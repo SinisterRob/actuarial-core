@@ -155,7 +155,8 @@ fn validate_observations(obs: &[SeverityObservation]) -> Result<(usize, usize), 
     Ok((n_uncensored, n_censored))
 }
 
-/// Evaluate exact left-truncated, right-censored log-likelihood for `dist` over `obs`.
+/// Evaluate exact left-truncated, right-censored log-likelihood for `dist` over `obs`
+/// directly in log-space (no linear-space density/survival underflow).
 pub fn severity_log_likelihood(
     dist: &SeverityDistribution,
     obs: &[SeverityObservation],
@@ -163,21 +164,20 @@ pub fn severity_log_likelihood(
     dist.validate()?;
     let mut ll = 0.0;
     for o in obs {
-        let num = if o.right_censored {
-            dist.survival(o.amount)
+        let mut contrib = if o.right_censored {
+            dist.ln_survival(o.amount)
         } else {
-            dist.pdf(o.amount)
+            dist.ln_pdf(o.amount)
         };
-        if !(num > 0.0) || !num.is_finite() {
+        if !contrib.is_finite() {
             return Ok(f64::NEG_INFINITY);
         }
-        let mut contrib = num.ln();
         if o.left_truncation > 0.0 {
-            let s_trunc = dist.survival(o.left_truncation);
-            if !(s_trunc > 0.0) || !s_trunc.is_finite() {
+            let ln_s_trunc = dist.ln_survival(o.left_truncation);
+            if !ln_s_trunc.is_finite() {
                 return Ok(f64::NEG_INFINITY);
             }
-            contrib -= s_trunc.ln();
+            contrib -= ln_s_trunc;
         }
         ll += contrib;
     }
@@ -260,46 +260,46 @@ fn build_from_unconstrained(
     family: SeverityFamily,
     params: &[f64],
 ) -> Option<SeverityDistribution> {
+    let valid_pos = |v: f64| v.is_finite() && v > 0.0;
     match family {
         SeverityFamily::Exponential => {
             let mean = params[0].exp();
-            mean.is_finite()
-                .then_some(SeverityDistribution::Exponential { mean })
+            valid_pos(mean).then_some(SeverityDistribution::Exponential { mean })
         }
         SeverityFamily::Lognormal => {
             let mu = params[0];
             let sigma = params[1].exp();
-            (mu.is_finite() && sigma.is_finite())
+            (mu.is_finite() && valid_pos(sigma))
                 .then_some(SeverityDistribution::Lognormal { mu, sigma })
         }
         SeverityFamily::Gamma => {
             let shape = params[0].exp();
             let scale = params[1].exp();
-            (shape.is_finite() && scale.is_finite())
+            (valid_pos(shape) && valid_pos(scale))
                 .then_some(SeverityDistribution::Gamma { shape, scale })
         }
         SeverityFamily::Weibull => {
             let shape = params[0].exp();
             let scale = params[1].exp();
-            (shape.is_finite() && scale.is_finite())
+            (valid_pos(shape) && valid_pos(scale))
                 .then_some(SeverityDistribution::Weibull { shape, scale })
         }
         SeverityFamily::Pareto => {
             let alpha = params[0].exp();
             let theta = params[1].exp();
-            (alpha.is_finite() && theta.is_finite())
+            (valid_pos(alpha) && valid_pos(theta))
                 .then_some(SeverityDistribution::Pareto { alpha, theta })
         }
         SeverityFamily::Loglogistic => {
             let alpha = params[0].exp();
             let beta = params[1].exp();
-            (alpha.is_finite() && beta.is_finite())
+            (valid_pos(alpha) && valid_pos(beta))
                 .then_some(SeverityDistribution::Loglogistic { alpha, beta })
         }
         SeverityFamily::GeneralizedPareto => {
             let xi = params[0].exp();
             let beta = params[1].exp();
-            (xi.is_finite() && beta.is_finite())
+            (valid_pos(xi) && valid_pos(beta))
                 .then_some(SeverityDistribution::GeneralizedPareto { xi, beta })
         }
     }
@@ -363,40 +363,46 @@ pub fn fit_severity_mle(
         });
     }
 
-    let sample_mean = uncensored_amounts.iter().sum::<f64>() / m;
-    let sample_var = (uncensored_amounts
+    // Scale-normalized moments avoid sample_mean^2 / sample_var overflow at ~1e200.
+    let max_x = uncensored_amounts
         .iter()
-        .map(|&x| (x - sample_mean).powi(2))
+        .copied()
+        .fold(0.0_f64, f64::max)
+        .max(f64::MIN_POSITIVE);
+    let scaled_mean = uncensored_amounts.iter().map(|&x| x / max_x).sum::<f64>() / m;
+    let scaled_var = (uncensored_amounts
+        .iter()
+        .map(|&x| (x / max_x - scaled_mean).powi(2))
         .sum::<f64>()
         / m)
-        .max(1e-8 * sample_mean * sample_mean);
+        .max(1e-8 * scaled_mean * scaled_mean);
+    let ln_sample_mean = scaled_mean.max(f64::MIN_POSITIVE).ln() + max_x.ln();
 
     let init: Vec<f64> = match family {
         SeverityFamily::Exponential => unreachable!(),
         SeverityFamily::Lognormal => vec![log_mean, log_sd.ln()],
         SeverityFamily::Gamma => {
-            let shape = (sample_mean * sample_mean / sample_var).clamp(0.1, 100.0);
-            let scale = (sample_mean / shape).max(1e-6);
-            vec![shape.ln(), scale.ln()]
+            let shape = (scaled_mean * scaled_mean / scaled_var).clamp(0.1, 100.0);
+            let ln_scale = ln_sample_mean - shape.ln();
+            vec![shape.ln(), ln_scale]
         }
         SeverityFamily::Weibull => {
             let shape = (1.28 / log_sd).clamp(0.2, 20.0);
-            vec![shape.ln(), sample_mean.max(1e-6).ln()]
+            vec![shape.ln(), ln_sample_mean]
         }
         SeverityFamily::Pareto => {
             let alpha = 2.5_f64;
-            let theta = (sample_mean * (alpha - 1.0)).max(1e-6);
-            vec![alpha.ln(), theta.ln()]
+            let ln_theta = ln_sample_mean + (alpha - 1.0).ln();
+            vec![alpha.ln(), ln_theta]
         }
         SeverityFamily::Loglogistic => {
             let alpha = (std::f64::consts::PI / (3.0_f64.sqrt() * log_sd)).clamp(0.5, 20.0);
-            let beta = log_mean.exp().max(1e-6);
-            vec![alpha.ln(), beta.ln()]
+            vec![alpha.ln(), log_mean]
         }
         SeverityFamily::GeneralizedPareto => {
             let xi = 0.25_f64;
-            let beta = (sample_mean * (1.0 - xi)).max(1e-6);
-            vec![xi.ln(), beta.ln()]
+            let ln_beta = ln_sample_mean + (1.0 - xi).ln();
+            vec![xi.ln(), ln_beta]
         }
     };
 
@@ -404,11 +410,11 @@ pub fn fit_severity_mle(
     let opt = nelder_mead(
         |p| {
             let Some(dist) = build_from_unconstrained(family, p) else {
-                return 1e300;
+                return f64::INFINITY;
             };
             match severity_log_likelihood(&dist, obs) {
                 Ok(ll) if ll.is_finite() => -ll,
-                _ => 1e300,
+                _ => f64::INFINITY,
             }
         },
         &init,
@@ -417,9 +423,14 @@ pub fn fit_severity_mle(
         2_000,
     )?;
 
+    if !opt.value.is_finite() {
+        return Err(CoreError::NonConvergence(
+            "severity MLE log-likelihood non-finite",
+        ));
+    }
     let dist = build_from_unconstrained(family, &opt.x)
         .ok_or(CoreError::NonConvergence("severity MLE failed to converge"))?;
-    let ll = -opt.value;
+    let ll = severity_log_likelihood(&dist, obs)?;
     if !ll.is_finite() {
         return Err(CoreError::NonConvergence(
             "severity MLE log-likelihood non-finite",
@@ -443,6 +454,8 @@ pub fn rank_severity_candidates(
     if families.is_empty() {
         return Err(CoreError::ShapeMismatch);
     }
+    // Propagate input validation errors immediately rather than masking as NonConvergence.
+    validate_observations(obs)?;
     let mut results = Vec::new();
     for &fam in families {
         if let Ok(fit) = fit_severity_mle(obs, fam) {

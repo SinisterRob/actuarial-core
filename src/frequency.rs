@@ -4,7 +4,10 @@
 
 use crate::error::CoreError;
 use crate::rng::DeterministicRng;
-use crate::special::ln_gamma;
+use crate::special::{gamma_q, ln_gamma, regularized_incomplete_beta};
+
+/// Upper exclusive `f64` bound for exact conversion to `u64` (`2^64`).
+const U64_EXCLUSIVE_BOUND: f64 = 18_446_744_073_709_551_616_u128 as f64;
 
 pub use crate::aggregate_loss::FrequencyDistribution;
 
@@ -40,17 +43,36 @@ pub fn frequency_pmf(freq: FrequencyDistribution, k: u64) -> Result<f64, CoreErr
 }
 
 /// Evaluate the exact cumulative probability `P(N <= k)` for a Panjer `(a, b, 0)`
-/// [`FrequencyDistribution`].
+/// [`FrequencyDistribution`] in `O(1)` time via regularized incomplete gamma / beta functions.
 pub fn frequency_cdf(freq: FrequencyDistribution, k: u64) -> Result<f64, CoreError> {
     freq.validate()?;
-    let mut acc = 0.0;
-    for j in 0..=k {
-        acc += frequency_pmf(freq, j)?;
-        if acc >= 1.0 {
-            return Ok(1.0);
-        }
+    if k == u64::MAX {
+        return Ok(1.0);
     }
-    Ok(acc.clamp(0.0, 1.0))
+    let kf = k as f64;
+    let cdf = match freq {
+        FrequencyDistribution::Poisson { lambda } => gamma_q(kf + 1.0, lambda),
+        FrequencyDistribution::Binomial { m, q } => {
+            if k >= m {
+                return Ok(1.0);
+            }
+            regularized_incomplete_beta(1.0 - q, (m - k) as f64, kf + 1.0)
+        }
+        FrequencyDistribution::NegativeBinomial { r, beta } => {
+            regularized_incomplete_beta(1.0 / (1.0 + beta), r, kf + 1.0)
+        }
+    };
+    if !cdf.is_finite() {
+        return Err(CoreError::NotFinite);
+    }
+    Ok(cdf.clamp(0.0, 1.0))
+}
+
+fn checked_f64_to_u64(v: f64) -> Result<u64, CoreError> {
+    if !v.is_finite() || v < 0.0 || v >= U64_EXCLUSIVE_BOUND {
+        return Err(CoreError::NotFinite);
+    }
+    Ok(v as u64)
 }
 
 /// Draw one random claim count from a Panjer `(a, b, 0)` [`FrequencyDistribution`]
@@ -61,7 +83,9 @@ pub fn sample_frequency(
 ) -> Result<u64, CoreError> {
     freq.validate()?;
     match freq {
-        FrequencyDistribution::Poisson { lambda } => Ok(rng.sample_poisson(lambda).round() as u64),
+        FrequencyDistribution::Poisson { lambda } => {
+            checked_f64_to_u64(rng.sample_poisson(lambda).round())
+        }
         FrequencyDistribution::Binomial { m, q } => {
             if m <= 64 {
                 let mut count = 0u64;
@@ -72,23 +96,38 @@ pub fn sample_frequency(
                 }
                 Ok(count)
             } else {
-                // Inverse-CDF walk starting from mode or Normal approx for huge m.
-                let mean = m as f64 * q;
-                let sd = (mean * (1.0 - q)).sqrt();
-                if mean > 30.0 && (m as f64 - mean) > 30.0 {
+                // Exploit symmetry Bin(m, q) == m - Bin(m, 1 - q) so the
+                // inverse-CDF branch always has mean <= 30.0 near k = 0.
+                let flipped = q > 0.5;
+                let q_eff = if flipped { 1.0 - q } else { q };
+                let mf = m as f64;
+                let mean = mf * q_eff;
+                let draw = if mean > 30.0 {
+                    let sd = (mean * (1.0 - q_eff)).sqrt();
                     let z = rng.next_standard_normal();
-                    Ok((mean + sd * z).round().clamp(0.0, m as f64) as u64)
+                    let raw = (mean + sd * z).round();
+                    if raw <= 0.0 {
+                        0
+                    } else if raw >= mf || raw >= U64_EXCLUSIVE_BOUND {
+                        m
+                    } else {
+                        (raw as u64).min(m)
+                    }
                 } else {
                     let u = rng.next_open01();
+                    let eff_freq = FrequencyDistribution::Binomial { m, q: q_eff };
                     let mut cdf = 0.0;
+                    let mut chosen = m;
                     for k in 0..=m {
-                        cdf += frequency_pmf(freq, k)?;
-                        if u <= cdf {
-                            return Ok(k);
+                        cdf += frequency_pmf(eff_freq, k)?;
+                        if u <= cdf || cdf >= 1.0 - 1e-15 {
+                            chosen = k;
+                            break;
                         }
                     }
-                    Ok(m)
-                }
+                    chosen
+                };
+                Ok(if flipped { m - draw } else { draw })
             }
         }
         FrequencyDistribution::NegativeBinomial { r, beta } => {
@@ -97,7 +136,7 @@ pub fn sample_frequency(
             if !lam.is_finite() {
                 return Err(CoreError::NotFinite);
             }
-            Ok(rng.sample_poisson(lam).round() as u64)
+            checked_f64_to_u64(rng.sample_poisson(lam).round())
         }
     }
 }
@@ -216,6 +255,16 @@ impl ZeroModifiedFrequency {
         }
     }
 
+    /// Stable evaluation of `1 - P_base(N = 0) = -expm1(ln P_base(0))`.
+    #[inline]
+    fn one_minus_base_p0(base: FrequencyDistribution) -> Result<f64, CoreError> {
+        let om = -base.ln_pgf_real(0.0).exp_m1();
+        if !(om > 0.0) || !om.is_finite() {
+            return Err(CoreError::DivideByZero("1 - p_0"));
+        }
+        Ok(om)
+    }
+
     /// Exact probability mass `P(N = k)`.
     pub fn pmf(self, k: u64) -> Result<f64, CoreError> {
         self.validate()?;
@@ -223,11 +272,7 @@ impl ZeroModifiedFrequency {
         if k == 0 {
             return Ok(p0_mod);
         }
-        let base_p0 = base.pgf_real(0.0);
-        let one_minus_base_p0 = 1.0 - base_p0;
-        if !(one_minus_base_p0 > 0.0) {
-            return Err(CoreError::DivideByZero("1 - p_0"));
-        }
+        let one_minus_base_p0 = Self::one_minus_base_p0(base)?;
         let pk = frequency_pmf(base, k)?;
         Ok(((1.0 - p0_mod) / one_minus_base_p0 * pk).clamp(0.0, 1.0))
     }
@@ -236,28 +281,50 @@ impl ZeroModifiedFrequency {
     pub fn mean(self) -> Result<f64, CoreError> {
         self.validate()?;
         let (base, p0_mod) = self.base_and_p0();
-        let scale = (1.0 - p0_mod) / (1.0 - base.pgf_real(0.0));
-        Ok(scale * base.mean())
+        let one_minus_base_p0 = Self::one_minus_base_p0(base)?;
+        let m = (1.0 - p0_mod) * (base.mean() / one_minus_base_p0);
+        if !m.is_finite() {
+            return Err(CoreError::NotFinite);
+        }
+        Ok(m)
     }
 
     /// Exact theoretical variance `Var(N)`.
     pub fn variance(self) -> Result<f64, CoreError> {
         self.validate()?;
         let (base, p0_mod) = self.base_and_p0();
-        let scale = (1.0 - p0_mod) / (1.0 - base.pgf_real(0.0));
+        let one_minus_base_p0 = Self::one_minus_base_p0(base)?;
+        let scale = (1.0 - p0_mod) / one_minus_base_p0;
         let base_mean = base.mean();
         let base_e_n2 = base.variance() + base_mean * base_mean;
-        let m = scale * base_mean;
-        Ok((scale * base_e_n2 - m * m).max(0.0))
+        let m = (1.0 - p0_mod) * (base_mean / one_minus_base_p0);
+        let var = scale * base_e_n2 - m * m;
+        if !var.is_finite() {
+            return Err(CoreError::NotFinite);
+        }
+        Ok(var.max(0.0))
     }
 
     /// Real probability generating function `P_N^M(z)` for `z in [0, 1]`.
     pub fn pgf_real(self, z: f64) -> Result<f64, CoreError> {
         self.validate()?;
+        if !z.is_finite() {
+            return Err(CoreError::NotFinite);
+        }
         let (base, p0_mod) = self.base_and_p0();
-        let base_p0 = base.pgf_real(0.0);
-        let scale = (1.0 - p0_mod) / (1.0 - base_p0);
-        Ok(p0_mod + scale * (base.pgf_real(z) - base_p0))
+        let one_minus_base_p0 = Self::one_minus_base_p0(base)?;
+        let ln_p0 = base.ln_pgf_real(0.0);
+        let ln_pz = base.ln_pgf_real(z);
+        let diff = if ln_p0 > -700.0 && (ln_pz - ln_p0).is_finite() {
+            ln_p0.exp() * (ln_pz - ln_p0).exp_m1()
+        } else {
+            base.pgf_real(z) - base.pgf_real(0.0)
+        };
+        let val = p0_mod + (1.0 - p0_mod) * (diff / one_minus_base_p0);
+        if !val.is_finite() {
+            return Err(CoreError::NotFinite);
+        }
+        Ok(val)
     }
 
     /// Draw one random claim count using [`DeterministicRng`].
@@ -267,7 +334,7 @@ impl ZeroModifiedFrequency {
         if p0_mod > 0.0 && rng.next_open01() < p0_mod {
             return Ok(0);
         }
-        // Draw from the zero-truncated base distribution via exact inverse-CDF / rejection.
+        // Draw from the zero-truncated base distribution via rejection or exact inverse-CDF.
         let base_p0 = base.pgf_real(0.0);
         if base_p0 < 0.9 {
             loop {
@@ -277,16 +344,33 @@ impl ZeroModifiedFrequency {
                 }
             }
         }
-        // Rare-event regime (p0_base >= 0.9): direct inverse-CDF on k >= 1.
+        // Rare-event regime (p0_base >= 0.9): fast linear scan then O(log k) exact CDF bisection.
         let u = rng.next_open01();
-        let scale = 1.0 / (1.0 - base_p0);
+        let one_minus_base_p0 = Self::one_minus_base_p0(base)?;
+        let scale = 1.0 / one_minus_base_p0;
         let mut cdf = 0.0;
-        for k in 1..=10_000_u64 {
+        for k in 1..=1_024_u64 {
             cdf += scale * frequency_pmf(base, k)?;
             if u <= cdf {
                 return Ok(k);
             }
         }
-        Ok(1)
+        // Bracket upper tail via O(1) exact `frequency_cdf`.
+        let target = base_p0 + u * one_minus_base_p0;
+        let mut lo = 1_024_u64;
+        let mut hi = 2_048_u64;
+        while hi < (u64::MAX / 2) && frequency_cdf(base, hi)? < target {
+            lo = hi;
+            hi *= 2;
+        }
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if frequency_cdf(base, mid)? < target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(hi)
     }
 }

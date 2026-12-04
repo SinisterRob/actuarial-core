@@ -93,12 +93,27 @@ impl LayerSpec {
 /// The underlying lognormal parameters satisfy
 /// $\mu = \ln(\text{mean}) - \tfrac{1}{2}\sigma^2$ so `E[X] = mean`.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "LognormalLayerModelRaw")]
 pub struct LognormalLayerModel {
     mean: f64,
     sigma: f64,
     inv_sigma: f64,
     log_mean: f64,
     pdf_scale: f64,
+}
+
+#[derive(serde::Deserialize)]
+struct LognormalLayerModelRaw {
+    mean: f64,
+    sigma: f64,
+}
+
+impl TryFrom<LognormalLayerModelRaw> for LognormalLayerModel {
+    type Error = CoreError;
+
+    fn try_from(raw: LognormalLayerModelRaw) -> Result<Self, Self::Error> {
+        Self::try_new(raw.mean, raw.sigma)
+    }
 }
 
 impl LognormalLayerModel {

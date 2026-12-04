@@ -575,19 +575,46 @@ pub fn normal_pdf(x: f64) -> f64 {
     (-0.5 * x * x).exp() / std::f64::consts::TAU.sqrt()
 }
 
-/// Student-*t* probability density function with `df > 0` degrees of freedom.
-pub fn student_t_pdf(x: f64, df: f64) -> f64 {
+/// Log Student-*t* probability density function with `df > 0` degrees of freedom.
+pub fn log_student_t_pdf(x: f64, df: f64) -> f64 {
     if x.is_nan() || df.is_nan() || df <= 0.0 {
         return f64::NAN;
     }
     if x.is_infinite() {
-        return 0.0;
+        return f64::NEG_INFINITY;
     }
-    let half_df = 0.5 * df;
-    let log_norm =
-        ln_gamma(half_df + 0.5) - ln_gamma(half_df) - 0.5 * (df * std::f64::consts::PI).ln();
-    let log_kernel = -0.5 * (df + 1.0) * ((x * x) / df).ln_1p();
-    (log_norm + log_kernel).exp()
+    let log_norm = if df > 1e8 {
+        // Stirling expansion of ln Γ((df+1)/2) - ln Γ(df/2) - 0.5 ln(df * pi)
+        // avoids catastrophic cancellation and df * PI overflow.
+        let inv_df = 1.0 / df;
+        -0.5 * std::f64::consts::TAU.ln() - 0.25 * inv_df + (inv_df * inv_df * inv_df) / 24.0
+    } else {
+        let half_df = 0.5 * df;
+        ln_gamma(half_df + 0.5)
+            - ln_gamma(half_df)
+            - f64::midpoint(df.ln(), std::f64::consts::PI.ln())
+    };
+    let ratio = if x.abs() > 1e100 {
+        let ln_r = 2.0 * x.abs().ln() - df.ln();
+        if ln_r > 700.0 {
+            return log_norm - f64::midpoint(df, 1.0) * ln_r;
+        }
+        ln_r.exp()
+    } else {
+        (x * x) / df
+    };
+    let log_kernel = -f64::midpoint(df, 1.0) * ratio.ln_1p();
+    log_norm + log_kernel
+}
+
+/// Student-*t* probability density function with `df > 0` degrees of freedom.
+pub fn student_t_pdf(x: f64, df: f64) -> f64 {
+    let lp = log_student_t_pdf(x, df);
+    if lp.is_nan() {
+        f64::NAN
+    } else {
+        lp.exp()
+    }
 }
 
 /// Log standard normal survival `ln Φ(-z)` without underflow for large `z > 0`.
@@ -617,6 +644,9 @@ pub fn gamma_q(a: f64, x: f64) -> f64 {
     if x == 0.0 {
         return 1.0;
     }
+    if x.is_infinite() {
+        return 0.0;
+    }
     if a < 1.0 && x <= SMALL_SHAPE_MAX_X {
         gamma_q_small_shape(a, x).clamp(0.0, 1.0)
     } else if x >= a + 1.0 {
@@ -634,6 +664,9 @@ pub fn log_gamma_q(a: f64, x: f64) -> f64 {
     }
     if x == 0.0 {
         return 0.0;
+    }
+    if x.is_infinite() {
+        return f64::NEG_INFINITY;
     }
     if a < 1.0 && x <= SMALL_SHAPE_MAX_X {
         gamma_q_small_shape(a, x).clamp(f64::MIN_POSITIVE, 1.0).ln()

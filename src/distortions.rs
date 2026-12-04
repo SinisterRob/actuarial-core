@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::special::{inv_normal_cdf, normal_cdf, normal_pdf, student_t_cdf, student_t_pdf};
+use crate::special::{inv_normal_cdf, log_student_t_pdf, normal_cdf, student_t_cdf};
 use crate::validate::validate_finite_slice;
 
 /// Concave distortion function `g: [0, 1] -> [0, 1]` with `g(0) = 0` and `g(1) = 1`.
@@ -113,6 +113,9 @@ impl Distortion {
     /// Evaluate `g(s)` for exceedance probability `s in [0, 1]`.
     #[inline]
     pub fn eval(&self, s: f64) -> f64 {
+        if s.is_nan() {
+            return f64::NAN;
+        }
         if s <= 0.0 {
             return 0.0;
         }
@@ -136,6 +139,9 @@ impl Distortion {
     /// Evaluate the closed-form derivative `g'(s)` for `s in (0, 1)`.
     #[inline]
     pub fn derivative(&self, s: f64) -> f64 {
+        if s.is_nan() {
+            return f64::NAN;
+        }
         if !(s > 0.0 && s < 1.0) {
             return 0.0;
         }
@@ -143,22 +149,16 @@ impl Distortion {
             Self::Ccoc { r } => 1.0 / (1.0 + r),
             Self::ProportionalHazard { alpha } => alpha * s.powf(alpha - 1.0),
             Self::Wang { lambda } => {
+                // φ(z + λ) / φ(z) = exp(-λ z - λ² / 2) in log-space (no underflow of φ(z)).
                 let z = inv_normal_cdf(s);
-                let den = normal_pdf(z);
-                if den > 0.0 {
-                    normal_pdf(z + lambda) / den
-                } else {
-                    0.0
-                }
+                (-lambda * z - 0.5 * lambda * lambda).exp()
             }
             Self::WangT { lambda, df } => {
+                // f_t(z + λ; df) / φ(z) evaluated in log-space.
                 let z = inv_normal_cdf(s);
-                let den = normal_pdf(z);
-                if den > 0.0 {
-                    student_t_pdf(z + lambda, df) / den
-                } else {
-                    0.0
-                }
+                let log_num = log_student_t_pdf(z + lambda, df);
+                let log_den = -0.5 * z * z - 0.5 * std::f64::consts::TAU.ln();
+                (log_num - log_den).exp()
             }
             Self::DualMoment { beta } => beta * (1.0 - s).powf(beta - 1.0),
             Self::Tvar { p } => {
@@ -178,6 +178,9 @@ impl Distortion {
             return Err(CoreError::ShapeMismatch);
         }
         for i in 0..s.len() {
+            if s[i].is_nan() {
+                return Err(CoreError::NotFinite);
+            }
             out[i] = self.eval(s[i]);
         }
         Ok(())
@@ -231,6 +234,9 @@ pub fn esscher_weights(losses: &[f64], probs: &[f64], theta: f64) -> Result<Vec<
         }
         if p > 0.0 {
             let e = theta * x;
+            if !e.is_finite() {
+                return Err(CoreError::NotFinite);
+            }
             if e > max_exp {
                 max_exp = e;
             }

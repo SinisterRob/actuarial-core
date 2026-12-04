@@ -64,6 +64,31 @@ where
 
     let mut c = a;
     let mut fc = fa;
+    if !(2.0 * (0.5 * b - 0.5 * a)).is_finite() {
+        // Bracket span exceeds f64::MAX; bisect once first via safe midpoint.
+        let mid = f64::midpoint(a, b);
+        let fmid = f(mid);
+        if !fmid.is_finite() {
+            return Err(CoreError::NotFinite);
+        }
+        if fmid == 0.0 {
+            return Ok(OptimizationResult {
+                x: mid,
+                value: 0.0,
+                iterations: 1,
+                converged: true,
+            });
+        }
+        if fa.signum() == fmid.signum() {
+            a = mid;
+            fa = fmid;
+        } else {
+            b = mid;
+            fb = fmid;
+        }
+        c = a;
+        fc = fa;
+    }
     let mut d = b - a;
     let mut e = d;
 
@@ -83,7 +108,7 @@ where
             fc = fa;
         }
         let tol1 = 2.0 * f64::EPSILON * b.abs() + 0.5 * tol;
-        let xm = 0.5 * (c - b);
+        let xm = 0.5 * c - 0.5 * b;
         if xm.abs() <= tol1 || fb == 0.0 {
             return Ok(OptimizationResult {
                 x: b,
@@ -177,7 +202,8 @@ where
 
     for iter in 1..=max_iter {
         let xm = f64::midpoint(a, b);
-        let tol1 = tol * x.abs() + 1e-10;
+        let span = (b - a).abs();
+        let tol1 = tol * x.abs() + (1e-3 * tol * span).max(f64::MIN_POSITIVE);
         let tol2 = 2.0 * tol1;
         if (x - xm).abs() <= (tol2 - 0.5 * (b - a)) {
             return Ok(OptimizationResult {
@@ -271,27 +297,47 @@ where
     F: FnMut(&[f64]) -> f64,
 {
     let d = initial.len();
-    if d == 0 || step_scales.len() != d || !tol.is_finite() || !(tol > 0.0) || max_iter == 0 {
+    if d == 0 || step_scales.len() != d {
         return Err(CoreError::ShapeMismatch);
+    }
+    if !tol.is_finite() || !(tol > 0.0) || max_iter == 0 {
+        return Err(CoreError::InvalidParameter(
+            "nelder_mead requires finite tol > 0 and max_iter >= 1",
+        ));
     }
     if initial.iter().any(|v| !v.is_finite()) || step_scales.iter().any(|v| !v.is_finite()) {
         return Err(CoreError::NotFinite);
     }
 
+    let sanitize_obj = |v: f64| if v.is_nan() { f64::INFINITY } else { v };
+    let mut eval_safe = |pt: &[f64]| -> f64 {
+        if pt.iter().all(|v| v.is_finite()) {
+            sanitize_obj(f(pt))
+        } else {
+            f64::INFINITY
+        }
+    };
+
     let mut simplex: Vec<Vec<f64>> = Vec::with_capacity(d + 1);
     simplex.push(initial.to_vec());
     for i in 0..d {
         let mut pt = initial.to_vec();
-        let step = if step_scales[i].abs() > 0.0 {
+        let mut step = if step_scales[i].abs() > 0.0 {
             step_scales[i]
         } else {
             0.05 * pt[i].abs().max(1.0)
         };
+        if !(pt[i] + step).is_finite() || (pt[i] + step) == pt[i] {
+            step = 1e-6 * pt[i].abs().max(1.0);
+        }
         pt[i] += step;
+        if !pt[i].is_finite() {
+            return Err(CoreError::NotFinite);
+        }
         simplex.push(pt);
     }
 
-    let mut vals: Vec<f64> = simplex.iter().map(|pt| f(pt)).collect();
+    let mut vals: Vec<f64> = simplex.iter().map(|pt| eval_safe(pt)).collect();
     let mut order: Vec<usize> = (0..=d).collect();
     let mut centroid = vec![0.0; d];
     let mut trial = vec![0.0; d];
@@ -325,21 +371,18 @@ where
         }
 
         centroid.fill(0.0);
+        let inv_d = 1.0 / d as f64;
         for &idx in &order[..d] {
             for j in 0..d {
-                centroid[j] += simplex[idx][j];
+                centroid[j] += simplex[idx][j] * inv_d;
             }
-        }
-        let inv_d = 1.0 / d as f64;
-        for cj in &mut centroid {
-            *cj *= inv_d;
         }
 
         // Reflection: x_r = c + (c - x_worst)
         for j in 0..d {
-            trial[j] = 2.0 * centroid[j] - simplex[worst][j];
+            trial[j] = centroid[j] + (centroid[j] - simplex[worst][j]);
         }
-        let f_ref = f(&trial);
+        let f_ref = eval_safe(&trial);
 
         if f_ref < f_best {
             // Expansion: x_e = c + 2 * (x_r - c)
@@ -347,7 +390,7 @@ where
             for j in 0..d {
                 expanded[j] = centroid[j] + 2.0 * (trial[j] - centroid[j]);
             }
-            let f_exp = f(&expanded);
+            let f_exp = eval_safe(&expanded);
             if f_exp < f_ref {
                 simplex[worst] = expanded;
                 vals[worst] = f_exp;
@@ -370,7 +413,7 @@ where
                     contracted[j] = f64::midpoint(centroid[j], simplex[worst][j]);
                 }
             }
-            let f_con = f(&contracted);
+            let f_con = eval_safe(&contracted);
             if f_con < f_worst.min(f_ref) {
                 simplex[worst] = contracted;
                 vals[worst] = f_con;
@@ -381,7 +424,7 @@ where
                     for j in 0..d {
                         simplex[idx][j] = f64::midpoint(best_pt[j], simplex[idx][j]);
                     }
-                    vals[idx] = f(&simplex[idx]);
+                    vals[idx] = eval_safe(&simplex[idx]);
                 }
             }
         }
