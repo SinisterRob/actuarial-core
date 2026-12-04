@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to `actuarial-core` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-04
+
+Initial extraction of shared pure-Rust numerical primitives and actuarial risk
+building blocks from the P&C actuarial kernel family (`reserving-kernels`,
+`pricing-kernels`, `reinsurance-kernels`, and `esg-kernels`).
+
+### Added
+
+- `error` (`CoreError`, `Result`) and `validate` (ingress slice validators).
+- `linalg`: Householder QR (column-norm rank test, L2 ridge augmentation, reusable
+  `QrWorkspace`), Cholesky, Jacobi symmetric eigensolver, SPD inverse, dense LU
+  solver, and quadratic forms.
+- `quadrature`: globally adaptive 15-point Gauss–Kronrod (G7–K15) quadrature
+  with geometric endpoint and anchor grading.
+- `special`: Cody `erfc`, normal CDF/PDF/inv-CDF, `log_normal_survival`,
+  Student-*t* CDF (log-space tail) and PDF, `ln_gamma` (with small-`z` zeta
+  series), `gamma_p`, `gamma_q`, `log_gamma_q`, `digamma`,
+  `regularized_incomplete_beta`, and scale-normalized Pearson/Spearman.
+- `rng`: deterministic Xoshiro256\*\* (`DeterministicRng`) and 4-wide SoA
+  Xoshiro256++ (`DeterministicRng4`) with 256-strip Ziggurat normal,
+  Marsaglia–Tsang Gamma, and Hörmann PTRD Poisson samplers.
+- `correlation`: validation, Kendall/Spearman conversions, rank-match
+  reordering, and Higham (2002) nearest-correlation repair.
+- `copulas`: Student-*t*, Clayton, Gumbel, and nested `GumbelHac` copulas with
+  `#[serde(try_from)]` validation and `MAX_COPULA_SAMPLES` bounds.
+- `distribution`: `EmpiricalDistribution`, least-quantile VaR, tie-symmetric
+  coherent TVaR, RVaR, CRPS/PIT, and Winkler interval score.
+- `capital_allocation`: Tasche (2008) Euler TVaR / RVaR / scale-normalized SD
+  allocations, `tvar_scenario_weights`, and Myers & Read (2001) default-put
+  allocation.
+- `severity` & `layers`: parametric `SeverityDistribution` (Lognormal, Pareto,
+  Single-Parameter Pareto, Exponential, Mixed Exponential, GPD), exact LEV and
+  excess ratios, `LayerSpec`, `LognormalLayerModel`, and `LognormalLayerSampler`.
+- `aggregate_loss`: Panjer `(a, b, 0)` recursion with scaling-and-squaring,
+  Robertson (1992) tilted radix-2 FFT, rounding and mean-preserving
+  discretization with `MAX_AGGREGATE_GRID_SIZE` bounds.
