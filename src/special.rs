@@ -610,11 +610,7 @@ pub fn log_student_t_pdf(x: f64, df: f64) -> f64 {
 /// Student-*t* probability density function with `df > 0` degrees of freedom.
 pub fn student_t_pdf(x: f64, df: f64) -> f64 {
     let lp = log_student_t_pdf(x, df);
-    if lp.is_nan() {
-        f64::NAN
-    } else {
-        lp.exp()
-    }
+    if lp.is_nan() { f64::NAN } else { lp.exp() }
 }
 
 /// Log standard normal survival `ln Φ(-z)` without underflow for large `z > 0`.

@@ -21,7 +21,10 @@ fn frequency_cdf_is_o1_even_at_u64_max() {
     assert!((frequency_cdf(pois, u64::MAX).unwrap() - 1.0).abs() < 1e-12);
     assert!((frequency_cdf(pois, 1_000_000_000).unwrap() - 1.0).abs() < 1e-12);
 
-    let bin = FrequencyDistribution::Binomial { m: 1_000_000, q: 0.3 };
+    let bin = FrequencyDistribution::Binomial {
+        m: 1_000_000,
+        q: 0.3,
+    };
     assert!((frequency_cdf(bin, u64::MAX).unwrap() - 1.0).abs() < 1e-12);
     assert!((frequency_cdf(bin, 1_000_000).unwrap() - 1.0).abs() < 1e-12);
 
@@ -48,7 +51,10 @@ fn sample_frequency_binomial_near_one_terminates_fast() {
 fn sample_frequency_rejects_u64_overflow() {
     let mut rng = DeterministicRng::from_seed(7);
     let huge = FrequencyDistribution::Poisson { lambda: 1e30 };
-    assert!(matches!(sample_frequency(huge, &mut rng), Err(CoreError::NotFinite)));
+    assert!(matches!(
+        sample_frequency(huge, &mut rng),
+        Err(CoreError::NotFinite)
+    ));
 }
 
 #[test]
@@ -78,7 +84,10 @@ fn zero_modified_heavy_tail_sample_does_not_truncate_to_one() {
         assert!(k >= 1);
         max_draw = max_draw.max(k);
     }
-    assert!(max_draw > 10_000, "expected tail draw > 10_000, got {max_draw}");
+    assert!(
+        max_draw > 10_000,
+        "expected tail draw > 10_000, got {max_draw}"
+    );
 }
 
 #[test]
@@ -96,9 +105,15 @@ fn distortions_handle_nan_and_extreme_tails() {
     // At s = 1e-200, z ≈ -30.2, normal_pdf(z) underflows to 0.0 in linear space,
     // but exp(-lambda * z - 0.5 * lambda^2) is huge and finite (> 1e6).
     let d_wang = wang.derivative(1e-200);
-    assert!(d_wang > 1e5, "expected positive tail derivative, got {d_wang}");
+    assert!(
+        d_wang > 1e5,
+        "expected positive tail derivative, got {d_wang}"
+    );
 
-    let wang_t = Distortion::WangT { lambda: 0.5, df: 10.0 };
+    let wang_t = Distortion::WangT {
+        lambda: 0.5,
+        df: 10.0,
+    };
     let d_wt = wang_t.derivative(1e-200);
     assert!(d_wt > 1.0, "expected WangT tail derivative > 1, got {d_wt}");
 
@@ -152,7 +167,8 @@ fn gamma_q_and_severity_handle_infinity_and_extreme_parameters() {
 
 #[test]
 fn lognormal_layer_model_serde_enforces_invariants() {
-    let bad = r#"{"mean": -100.0, "sigma": 0.5, "inv_sigma": 2.0, "log_mean": 0.0, "pdf_scale": 1.0}"#;
+    let bad =
+        r#"{"mean": -100.0, "sigma": 0.5, "inv_sigma": 2.0, "log_mean": 0.0, "pdf_scale": 1.0}"#;
     assert!(serde_json::from_str::<LognormalLayerModel>(bad).is_err());
 
     let ok = LognormalLayerModel::try_new(1000.0, 0.8).unwrap();
