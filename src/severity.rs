@@ -16,7 +16,11 @@
 use std::f64::consts::TAU;
 
 use crate::error::CoreError;
-use crate::special::normal_cdf;
+use crate::quadrature::integrate_finite;
+use crate::rng::DeterministicRng;
+use crate::special::{
+    gamma_p, gamma_q, inv_normal_cdf, ln_gamma, normal_cdf, regularized_incomplete_beta,
+};
 use crate::validate::validate_nonnegative_finite_vector;
 
 fn divide_vectors(numerator: &[f64], denominator: &[f64]) -> Result<Vec<f64>, CoreError> {
@@ -317,6 +321,30 @@ pub enum SeverityDistribution {
         /// Scale parameter `β > 0`.
         beta: f64,
     },
+    /// Gamma distribution (`shape > 0`, `scale > 0`):
+    /// `f(x) = x^{shape - 1} exp(-x / scale) / (Γ(shape) scale^{shape})`.
+    Gamma {
+        /// Shape parameter `shape > 0`.
+        shape: f64,
+        /// Scale parameter `scale > 0`.
+        scale: f64,
+    },
+    /// Weibull distribution (`shape > 0`, `scale > 0`):
+    /// `S(x) = exp(-(x / scale)^{shape})`.
+    Weibull {
+        /// Shape parameter `shape > 0`.
+        shape: f64,
+        /// Scale parameter `scale > 0`.
+        scale: f64,
+    },
+    /// Log-logistic (Fisk) distribution (`alpha > 0`, `beta > 0`):
+    /// `S(x) = 1 / (1 + (x / beta)^{alpha})`.
+    Loglogistic {
+        /// Shape parameter `alpha > 0` (`> 1` for finite mean).
+        alpha: f64,
+        /// Scale (median) parameter `beta > 0`.
+        beta: f64,
+    },
 }
 
 impl SeverityDistribution {
@@ -351,6 +379,21 @@ impl SeverityDistribution {
     /// Construct a Generalized Pareto (GPD) severity with shape `xi` and scale `beta`.
     pub const fn gpd(xi: f64, beta: f64) -> Self {
         Self::GeneralizedPareto { xi, beta }
+    }
+
+    /// Construct a Gamma severity with `shape > 0` and `scale > 0`.
+    pub const fn gamma(shape: f64, scale: f64) -> Self {
+        Self::Gamma { shape, scale }
+    }
+
+    /// Construct a Weibull severity with `shape > 0` and `scale > 0`.
+    pub const fn weibull(shape: f64, scale: f64) -> Self {
+        Self::Weibull { shape, scale }
+    }
+
+    /// Construct a Log-logistic (Fisk) severity with shape `alpha > 0` and scale `beta > 0`.
+    pub const fn loglogistic(alpha: f64, beta: f64) -> Self {
+        Self::Loglogistic { alpha, beta }
     }
 
     /// Discretize onto `0, step, ..., max_index * step` via the Method of Rounding.
@@ -452,6 +495,26 @@ impl SeverityDistribution {
                     ));
                 }
             }
+            Self::Gamma { shape, scale } | Self::Weibull { shape, scale } => {
+                if !shape.is_finite() || !scale.is_finite() {
+                    return Err(CoreError::NotFinite);
+                }
+                if *shape <= 0.0 || *scale <= 0.0 {
+                    return Err(CoreError::InvalidParameter(
+                        "Gamma/Weibull shape and scale must be > 0",
+                    ));
+                }
+            }
+            Self::Loglogistic { alpha, beta } => {
+                if !alpha.is_finite() || !beta.is_finite() {
+                    return Err(CoreError::NotFinite);
+                }
+                if *alpha <= 0.0 || *beta <= 0.0 {
+                    return Err(CoreError::InvalidParameter(
+                        "Loglogistic alpha and beta must be > 0",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -485,6 +548,15 @@ impl SeverityDistribution {
                     (-x / beta).exp()
                 } else {
                     (-((xi * x / beta).ln_1p()) / xi).exp()
+                }
+            }
+            Self::Gamma { shape, scale } => gamma_q(*shape, x / scale),
+            Self::Weibull { shape, scale } => (-(x / scale).powf(*shape)).exp(),
+            Self::Loglogistic { alpha, beta } => {
+                if x.is_infinite() {
+                    0.0
+                } else {
+                    1.0 / (1.0 + (x / beta).powf(*alpha))
                 }
             }
         }
@@ -533,6 +605,21 @@ impl SeverityDistribution {
                     (-(1.0 / xi + 1.0) * (xi * x / beta).ln_1p()).exp() / beta
                 }
             }
+            Self::Gamma { shape, scale } => {
+                let u = x / scale;
+                ((shape - 1.0) * u.ln() - u - ln_gamma(*shape) - scale.ln()).exp()
+            }
+            Self::Weibull { shape, scale } => {
+                let u = x / scale;
+                let u_pow = u.powf(*shape);
+                (shape / scale) * u.powf(shape - 1.0) * (-u_pow).exp()
+            }
+            Self::Loglogistic { alpha, beta } => {
+                let u = x / beta;
+                let u_a = u.powf(*alpha);
+                let denom = 1.0 + u_a;
+                (alpha / beta) * u.powf(alpha - 1.0) / (denom * denom)
+            }
         }
     }
 
@@ -562,6 +649,16 @@ impl SeverityDistribution {
             Self::GeneralizedPareto { xi, beta } => {
                 if *xi < 1.0 {
                     Some(beta / (1.0 - xi))
+                } else {
+                    None
+                }
+            }
+            Self::Gamma { shape, scale } => Some(shape * scale),
+            Self::Weibull { shape, scale } => Some(scale * ln_gamma(1.0 + 1.0 / shape).exp()),
+            Self::Loglogistic { alpha, beta } => {
+                if *alpha > 1.0 {
+                    let ratio = std::f64::consts::PI / alpha;
+                    Some(beta * ratio / ratio.sin())
                 } else {
                     None
                 }
@@ -627,6 +724,27 @@ impl SeverityDistribution {
                     }
                 }
             }
+            Self::Gamma { shape, scale } => {
+                let u = limit / scale;
+                shape * scale * gamma_p(shape + 1.0, u) + limit * gamma_q(*shape, u)
+            }
+            Self::Weibull { shape, scale } => {
+                let a = 1.0 + 1.0 / shape;
+                let u = (limit / scale).powf(*shape);
+                scale * ln_gamma(a).exp() * gamma_p(a, u) + limit * (-u).exp()
+            }
+            Self::Loglogistic { alpha, beta } => {
+                if *alpha > 1.0 {
+                    let u_pow = (limit / beta).powf(*alpha);
+                    let w = u_pow / (1.0 + u_pow);
+                    let ratio = std::f64::consts::PI / alpha;
+                    let mean = beta * ratio / ratio.sin();
+                    mean * regularized_incomplete_beta(w, 1.0 + 1.0 / alpha, 1.0 - 1.0 / alpha)
+                        + limit / (1.0 + u_pow)
+                } else {
+                    integrate_finite(|x| self.survival(x), 0.0, limit, &[*beta], 0.0)?
+                }
+            }
         };
         Ok(lev)
     }
@@ -681,6 +799,9 @@ impl SeverityDistribution {
                 .map(|(&w, &m)| w * exponential_layer(m, a, l))
                 .sum(),
             Self::GeneralizedPareto { xi, beta } => gpd_layer(*xi, *beta, a, l),
+            Self::Gamma { .. } | Self::Weibull { .. } | Self::Loglogistic { .. } => {
+                integrate_finite(|x| self.survival(x), a, a + l, &[], 0.0)?
+            }
         };
         if !layer.is_finite() {
             return Err(CoreError::NotFinite);
@@ -739,6 +860,24 @@ impl SeverityDistribution {
                     (beta + xi * a) * gpd_survival(*xi, *beta, a) / (1.0 - xi)
                 }
             }
+            Self::Gamma { shape, scale } => {
+                let u = a / scale;
+                (shape * scale * gamma_q(shape + 1.0, u) - a * gamma_q(*shape, u)).max(0.0)
+            }
+            Self::Weibull { shape, scale } => {
+                let k = 1.0 + 1.0 / shape;
+                let u = (a / scale).powf(*shape);
+                (scale * ln_gamma(k).exp() * gamma_q(k, u) - a * (-u).exp()).max(0.0)
+            }
+            Self::Loglogistic { alpha, beta } => {
+                let u_pow = (a / beta).powf(*alpha);
+                let w = u_pow / (1.0 + u_pow);
+                let ratio = std::f64::consts::PI / alpha;
+                let m = beta * ratio / ratio.sin();
+                (m * (1.0 - regularized_incomplete_beta(w, 1.0 + 1.0 / alpha, 1.0 - 1.0 / alpha))
+                    - a / (1.0 + u_pow))
+                    .max(0.0)
+            }
         };
         if !excess.is_finite() {
             return Err(CoreError::NotFinite);
@@ -792,5 +931,89 @@ impl SeverityDistribution {
             return Err(CoreError::DivideByZero("basic limit LEV"));
         }
         Ok(num / den)
+    }
+
+    /// Quantile function `F⁻¹(p)` for `p in (0, 1)` (`0.0` at `p = 0.0`).
+    pub fn quantile(&self, p: f64) -> Result<f64, CoreError> {
+        self.validate()?;
+        if !p.is_finite() {
+            return Err(CoreError::NotFinite);
+        }
+        if !(0.0..1.0).contains(&p) {
+            return Err(CoreError::InvalidProbability { value: p });
+        }
+        if p == 0.0 {
+            return Ok(match self {
+                Self::SingleParameterPareto { theta, .. } => *theta,
+                _ => 0.0,
+            });
+        }
+        let q = match self {
+            Self::Lognormal { mu, sigma } => (mu + sigma * inv_normal_cdf(p)).exp(),
+            Self::Pareto { alpha, theta } => theta * ((-(-p).ln_1p() / alpha).exp_m1()),
+            Self::SingleParameterPareto { alpha, theta } => theta * (1.0 - p).powf(-1.0 / alpha),
+            Self::Exponential { mean } => -mean * (-p).ln_1p(),
+            Self::GeneralizedPareto { xi, beta } => {
+                if xi.abs() <= GPD_EXPONENTIAL_XI {
+                    -beta * (-p).ln_1p()
+                } else {
+                    (beta / xi) * ((-xi * (-p).ln_1p()).exp_m1())
+                }
+            }
+            Self::Weibull { shape, scale } => scale * (-(-p).ln_1p()).powf(1.0 / shape),
+            Self::Loglogistic { alpha, beta } => beta * (p / (1.0 - p)).powf(1.0 / alpha),
+            Self::Gamma { .. } | Self::MixedExponential { .. } => {
+                // Monotone bisection on F(x) = 1 - S(x) = p.
+                let mut lo = 0.0_f64;
+                let mut hi = self.unbounded_mean().unwrap_or(1.0).max(1.0);
+                while self.cdf(hi) < p && hi < 1e150 {
+                    lo = hi;
+                    hi *= 2.0;
+                }
+                for _ in 0..100 {
+                    let mid = f64::midpoint(lo, hi);
+                    if self.cdf(mid) < p {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                    if hi - lo <= 1e-13 * hi.max(1.0) {
+                        break;
+                    }
+                }
+                f64::midpoint(lo, hi)
+            }
+        };
+        if !q.is_finite() {
+            return Err(CoreError::NotFinite);
+        }
+        Ok(q)
+    }
+
+    /// Draw one random severity variate using [`DeterministicRng`].
+    pub fn sample(&self, rng: &mut DeterministicRng) -> Result<f64, CoreError> {
+        self.validate()?;
+        let x = match self {
+            Self::Lognormal { mu, sigma } => (mu + sigma * rng.next_standard_normal()).exp(),
+            Self::Gamma { shape, scale } => rng.sample_gamma(*shape, *scale),
+            Self::MixedExponential { weights, means } => {
+                let u = rng.next_open01();
+                let mut acc = 0.0;
+                let mut chosen = *means.last().ok_or(CoreError::ShapeMismatch)?;
+                for (&w, &m) in weights.iter().zip(means.iter()) {
+                    acc += w;
+                    if u <= acc {
+                        chosen = m;
+                        break;
+                    }
+                }
+                -chosen * rng.next_open01().ln()
+            }
+            _ => self.quantile(rng.next_open01())?,
+        };
+        if !x.is_finite() {
+            return Err(CoreError::NotFinite);
+        }
+        Ok(x)
     }
 }

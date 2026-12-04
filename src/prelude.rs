@@ -20,8 +20,18 @@ pub use crate::correlation::{
     CorrelationRepair, CorrelationType, HighamOptions, nearest_correlation_matrix,
     repair_correlation_matrix,
 };
+pub use crate::distortions::{Distortion, esscher_weights, spectral_risk_measure};
 pub use crate::distribution::{EmpiricalDistribution, mean, rvar, tvar_coherent, var_least_index};
 pub use crate::error::{CoreError, Result};
+pub use crate::fitting::{
+    GoodnessOfFit, SeverityFamily, SeverityFitResult, SeverityObservation, fit_severity_mle,
+    rank_severity_candidates, severity_log_likelihood,
+};
+pub use crate::frequency::{
+    ZeroModifiedFrequency, fit_negative_binomial_mom, fit_poisson, frequency_cdf, frequency_pmf,
+    sample_frequency,
+};
 pub use crate::layers::{LayerSpec, LognormalLayerModel, LognormalLayerSampler};
+pub use crate::optimize::{OptimizationResult, brent_minimize, brent_root, nelder_mead};
 pub use crate::rng::{DeterministicRng, MAX_SIMULATION_SAMPLES};
 pub use crate::severity::SeverityDistribution;

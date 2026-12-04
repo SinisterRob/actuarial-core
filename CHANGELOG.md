@@ -5,6 +5,26 @@ All notable changes to `actuarial-core` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-04
+
+### Added
+
+- `frequency`: exact `frequency_pmf`, `frequency_cdf`, `sample_frequency`,
+  `fit_poisson`, `fit_negative_binomial_mom` for Panjer `(a, b, 0)` counts, plus
+  `ZeroModifiedFrequency` for zero-modified and zero-truncated `(a, b, 1)` counts.
+- `distortions`: canonical concave distortion functions (`Ccoc`,
+  `ProportionalHazard`, `Wang`, `WangT`, `DualMoment`, `Tvar` with `eval`,
+  `derivative`, `eval_slice`), Esscher exponential tilting (`esscher_weights`),
+  and exact empirical Choquet `spectral_risk_measure`.
+- `severity`: added `Gamma`, `Weibull`, and `Loglogistic` (Fisk) families with
+  closed-form LEV/excess ratios, plus `quantile(p)` and `sample(&mut DeterministicRng)`
+  across all 9 severity families.
+- `optimize`: Brent (1973) 1D root finder (`brent_root`), 1D minimizer
+  (`brent_minimize`), and derivative-free Nelder–Mead simplex minimizer (`nelder_mead`).
+- `fitting`: left-truncated / right-censored parametric severity MLE
+  (`fit_severity_mle`, `severity_log_likelihood`, `rank_severity_candidates`)
+  with KS, Anderson–Darling, AIC, and BIC goodness-of-fit diagnostics.
+
 ## [0.1.0] - 2026-12-04
 
 Initial extraction of shared pure-Rust numerical primitives and actuarial risk

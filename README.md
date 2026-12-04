@@ -15,8 +15,11 @@ It has `serde` as its only runtime dependency, forbids `unsafe` code (`#![forbid
 | `correlation` | Correlation validation, Higham (2002) nearest-correlation repair, Kendall/Spearman conversions, rank-match reordering |
 | `copulas` | Multivariate Student-*t*, Clayton, Gumbel, and nested Gumbel HAC copulas |
 | `distribution` | `EmpiricalDistribution`, least-quantile VaR, tie-symmetric coherent TVaR, RVaR, empirical risk summaries, CRPS/PIT |
+| `distortions` | Concave distortions (`Ccoc`, `ProportionalHazard`, `Wang`, `WangT`, `DualMoment`, `Tvar`), `esscher_weights`, empirical Choquet `spectral_risk_measure` |
 | `capital_allocation` | Tasche (2008) Euler TVaR / RVaR / SD allocations, scenario tail weights, Myers & Read (2001) default-put allocation |
-| `severity` & `layers` | Parametric `SeverityDistribution` (Lognormal, Pareto, Single-Parameter Pareto, Exponential, Mixed Exponential, GPD), exact LEV/excess ratios, `LayerSpec`, lognormal layer models |
+| `frequency` | Panjer `(a, b, 0)` PMF/CDF/sampling/fitting and zero-modified / zero-truncated `(a, b, 1)` claim-count models |
+| `severity` & `layers` | 9 parametric `SeverityDistribution` families (Lognormal, Pareto, Single-Parameter Pareto, Exponential, Mixed Exponential, GPD, Gamma, Weibull, Loglogistic) with exact LEV/excess ratios, `quantile`, `sample`, `LayerSpec`, lognormal layer models |
+| `fitting` & `optimize` | Left-truncated / right-censored severity MLE with KS/AD/AIC/BIC diagnostics, Brent root/minimization, and Nelder–Mead simplex |
 | `aggregate_loss` | Panjer `(a, b, 0)` recursion with scaling-and-squaring, Robertson (1992) tilted radix-2 FFT, rounding & mean-preserving discretization |
 
 ## Quick Example
