@@ -5,6 +5,30 @@ All notable changes to `actuarial-core` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-04
+
+### Fixed (adversarial hardening pass)
+
+- **`frequency`**: replaced unbounded `O(k)` loop in `frequency_cdf` with exact
+  `O(1)` regularized incomplete gamma / beta closed forms; exploited Binomial
+  symmetry (`1 - q`) in `sample_frequency` to eliminate hang for large `m` with
+  `q -> 1`; fixed `ZeroModifiedFrequency` `1 - p0` cancellation via
+  `-ln_pgf_real(0.0).exp_m1()` and unbounded tail sampling via exact CDF
+  bisection; checked `u64` conversion bounds.
+- **`special` & `distortions`**: added `+inf` guards in `gamma_q`/`log_gamma_q`;
+  added Stirling-safe `log_student_t_pdf` and log-space `Wang`/`WangT`
+  derivatives; fixed `NaN` propagation in `Distortion::eval`/`eval_slice` and
+  overflow error reporting in `esscher_weights`.
+- **`severity` & `layers`**: added log-space `ln_pdf` and `ln_survival`,
+  overflow-safe `Weibull`/`Loglogistic` PDF/LEV/excess, quantile-anchored
+  `layer_expected_loss`, scale-relative `quantile` bisection, and
+  `#[serde(try_from)]` validation on `LognormalLayerModel`.
+- **`optimize` & `fitting`**: sanitized `-NaN`/non-finite vertices in
+  `nelder_mead`; fixed narrow-interval tolerance in `brent_minimize` and huge
+  bracket overflow in `brent_root`; switched `severity_log_likelihood` to log
+  space; scale-normalized Gamma MLE initialization; rejected sentinel penalty
+  convergence and propagated validation errors in `rank_severity_candidates`.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
