@@ -201,7 +201,7 @@ pub fn euler_sd_allocation(
     if kappa < 0.0 {
         return Err(CoreError::Negative);
     }
-    let (d, n, total) = validate_and_sum_lines(lines)?;
+    let (d, n, mut total) = validate_and_sum_lines(lines)?;
     let nf = n as f64;
     let denom = if n > 1 { nf - 1.0 } else { 1.0 };
 
@@ -211,13 +211,14 @@ pub fn euler_sd_allocation(
         .map(|&s| (s - portfolio_mean).abs())
         .fold(0.0_f64, f64::max);
     let total_sd = if n > 1 && total_scale > 0.0 {
-        let scaled_var = total
-            .iter()
-            .map(|&s| ((s - portfolio_mean) / total_scale).powi(2))
-            .sum::<f64>()
-            / denom;
+        // Reuse the portfolio buffer for all line covariances.
+        for s in &mut total {
+            *s = (*s - portfolio_mean) / total_scale;
+        }
+        let scaled_var = compensated_sum(total.iter().map(|s| s * s)) / denom;
         total_scale * scaled_var.sqrt()
     } else {
+        total.fill(0.0);
         0.0
     };
     let portfolio_risk_measure = portfolio_mean + kappa * total_sd;
@@ -236,29 +237,37 @@ pub fn euler_sd_allocation(
             .iter()
             .map(|&x| (x - mu_i).abs())
             .fold(0.0_f64, f64::max);
-        let sd_i = if n > 1 && col_scale > 0.0 {
-            let scaled_var_i = col
-                .iter()
-                .map(|&x| ((x - mu_i) / col_scale).powi(2))
-                .sum::<f64>()
-                / denom;
-            col_scale * scaled_var_i.sqrt()
+        let (sd_i, cap_i) = if n > 1 && col_scale > 0.0 {
+            // Share each normalized deviation across variance and covariance.
+            // Scaling avoids overflow for losses around 1e160.
+            // Independent lanes let the compiler vectorize the compensated sums.
+            let mut variances: [Compensated; 4] = Default::default();
+            let mut covariances: [Compensated; 4] = Default::default();
+            let (blocks, tail) = col.as_chunks::<4>();
+            let (totals, rest) = total.as_chunks::<4>();
+            for (x, z) in blocks.iter().zip(totals) {
+                for i in 0..4 {
+                    let y = (x[i] - mu_i) / col_scale;
+                    variances[i].add(y * y);
+                    covariances[i].add(y * z[i]);
+                }
+            }
+            let mut variance = Compensated::merge(variances);
+            let mut covariance = Compensated::merge(covariances);
+            for (&x, &z) in tail.iter().zip(rest) {
+                let y = (x - mu_i) / col_scale;
+                variance.add(y * y);
+                covariance.add(y * z);
+            }
+            let sd = col_scale * (variance.value() / denom).sqrt();
+            let capital = if total_sd > 0.0 {
+                kappa * col_scale * ((covariance.value() / denom) / (total_sd / total_scale))
+            } else {
+                0.0
+            };
+            (sd, capital)
         } else {
-            0.0
-        };
-        let cap_i = if n > 1 && total_sd > 0.0 && col_scale > 0.0 {
-            // Evaluate Cov(X_i, S) / sigma(S) with both deviations normalized so
-            // extreme monetary scales (~1e160) cannot overflow intermediate products.
-            let scaled_cov_is = col
-                .iter()
-                .zip(total.iter())
-                .map(|(&x, &s)| ((x - mu_i) / col_scale) * ((s - portfolio_mean) / total_scale))
-                .sum::<f64>()
-                / denom;
-            let total_sd_unit = total_sd / total_scale;
-            kappa * col_scale * (scaled_cov_is / total_sd_unit)
-        } else {
-            0.0
+            (0.0, 0.0)
         };
         let standalone_rm = mu_i + kappa * sd_i;
         let alloc_tot = mu_i + cap_i;
@@ -456,6 +465,46 @@ fn validate_and_sum_lines(lines: &[&[f64]]) -> Result<(usize, usize, Vec<f64>), 
     Ok((lines.len(), n, total))
 }
 
+// Neumaier compensation preserves small terms when signed contributions cancel.
+#[derive(Default)]
+struct Compensated {
+    sum: f64,
+    correction: f64,
+}
+
+impl Compensated {
+    fn merge(lanes: [Self; 4]) -> Self {
+        let mut merged = Self::default();
+        for lane in lanes {
+            merged.add(lane.sum);
+            merged.add(lane.correction);
+        }
+        merged
+    }
+
+    fn add(&mut self, value: f64) {
+        let next = self.sum + value;
+        self.correction += if self.sum.abs() >= value.abs() {
+            (self.sum - next) + value
+        } else {
+            (value - next) + self.sum
+        };
+        self.sum = next;
+    }
+
+    fn value(self) -> f64 {
+        self.sum + self.correction
+    }
+}
+
+fn compensated_sum(values: impl Iterator<Item = f64>) -> f64 {
+    let mut acc = Compensated::default();
+    for value in values {
+        acc.add(value);
+    }
+    acc.value()
+}
+
 /// Exact O(N) tie-symmetric sparse scenario weights `(idx, w_idx)` (`sum w == 1`)
 /// and exact portfolio risk measure `sum w_idx * total[idx]`, matching
 /// `(1 / (p_high - p_low)) * int_{p_low}^{p_high} F^-(u) du`.
@@ -470,7 +519,7 @@ fn coherent_interval_sparse_weights(
     if p_low == 0.0 && p_high == 1.0 {
         let weight = 1.0 / nf;
         let sparse = (0..n).map(|idx| (idx, weight)).collect();
-        let portfolio_risk = total.iter().map(|&value| weight * value).sum();
+        let portfolio_risk = compensated_sum(total.iter().map(|&value| weight * value));
         return (sparse, portfolio_risk);
     }
 
@@ -513,7 +562,6 @@ fn coherent_interval_sparse_weights(
 
     let interior_w = 1.0 / (nf * width);
     let mut sparse = Vec::with_capacity(k_hi - k_lo + 8);
-    let mut portfolio_risk = 0.0;
 
     if v_lo == v_hi {
         // Entire quantile interval lies within a single tie value v_lo.
@@ -547,7 +595,6 @@ fn coherent_interval_sparse_weights(
             n_lt_hi += 1;
         } else if v < v_hi {
             sparse.push((idx, interior_w));
-            portfolio_risk += interior_w * v;
             n_lt_hi += 1;
         } else if v == v_hi {
             eq_hi.push(idx);
@@ -560,7 +607,6 @@ fn coherent_interval_sparse_weights(
     if lo_end > lo_start && !eq_lo.is_empty() {
         let group_mass = (lo_end - lo_start) / width;
         let w_lo = group_mass / eq_lo.len() as f64;
-        portfolio_risk += group_mass * v_lo;
         for idx in eq_lo {
             sparse.push((idx, w_lo));
         }
@@ -572,12 +618,12 @@ fn coherent_interval_sparse_weights(
     if hi_end > hi_start && !eq_hi.is_empty() {
         let group_mass = (hi_end - hi_start) / width;
         let w_hi = group_mass / eq_hi.len() as f64;
-        portfolio_risk += group_mass * v_hi;
         for idx in eq_hi {
             sparse.push((idx, w_hi));
         }
     }
 
+    let portfolio_risk = compensated_sum(sparse.iter().map(|&(i, w)| w * total[i]));
     (sparse, portfolio_risk)
 }
 
@@ -597,10 +643,7 @@ fn build_euler_result(
 
     for &col in lines {
         let mu_i = mean(col)?;
-        let mut ac_i = 0.0;
-        for &(idx, w) in sparse_weights {
-            ac_i += w * col[idx];
-        }
+        let ac_i = compensated_sum(sparse_weights.iter().map(|&(idx, w)| w * col[idx]));
         standalone_means.push(mu_i);
         allocated_total.push(ac_i);
         allocated_capital.push(ac_i - mu_i);
@@ -658,5 +701,75 @@ fn finalize_euler_struct(
         allocation_shares,
         diversification_credit,
         diversification_ratio,
+    }
+}
+
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+
+    #[test]
+    fn sd_includes_partial_blocks() {
+        for n in 2..=11 {
+            let line: Vec<_> = (1..=n).map(f64::from).collect();
+            let result = euler_sd_allocation(&[&line, &line], 1.0).unwrap();
+            let sd = (f64::from(n * (n + 1)) / 12.0).sqrt();
+            assert!(result.allocated_capital[0].to_bits().abs_diff(sd.to_bits()) <= 8);
+            assert!(
+                result.standalone_risk_measures[0]
+                    .to_bits()
+                    .abs_diff((f64::from(n + 1) / 2.0 + sd).to_bits())
+                    <= 8
+            );
+        }
+    }
+
+    #[test]
+    fn sd_is_invariant_to_a_large_location_shift() {
+        // Identical lines contribute their own sample SD to capital.
+        let sd = (38.0_f64 / 3.0).sqrt();
+        for offset in [0.0, 1e12] {
+            let line = [0.0, 1.0, 3.0, 8.0].map(|x| x + offset);
+            let result = euler_sd_allocation(&[&line, &line], 1.0).unwrap();
+            assert_eq!(result.standalone_risk_measures[0], offset + 3.0 + sd);
+            assert!(result.allocated_capital[0].to_bits().abs_diff(sd.to_bits()) <= 8);
+        }
+    }
+
+    #[test]
+    fn signed_cancellation_retains_small_terms_in_both_orders() {
+        for terms in [[1e20, 1.0, -1e20], [1.0, 1e20, -1e20]] {
+            assert_eq!(compensated_sum(terms.into_iter()), 1.0);
+        }
+    }
+
+    #[test]
+    fn tied_scenarios_with_a_signed_hedge_preserve_capital() {
+        let mut gross = Vec::new();
+        let mut hedge = Vec::new();
+        for i in 0..4096 {
+            let shock = f64::from(i % 64);
+            let shift = f64::from(i / 64 % 8);
+            gross.push(128.0 + shock + shift);
+            hedge.push(-shift - shock / 2.0);
+        }
+        // S is uniform on 128, 128.5, ..., 159.5, each repeated 64 times.
+        // The RVaR interval includes 0.4, 1, 1, 1, 1, 0.4 atoms at ranks 58..63.
+        let lines = [gross.as_slice(), hedge.as_slice()];
+        let sd_capital = 2.0 * (4096.0_f64 / 48.0).sqrt();
+        for (result, expected) in [
+            (euler_rvar_allocation(&lines, 0.9, 0.975).unwrap(), 14.0_f64),
+            (euler_sd_allocation(&lines, 2.0).unwrap(), sd_capital),
+        ] {
+            let allocated = result.allocated_capital.iter().sum::<f64>();
+            let reported = result.portfolio_risk_capital;
+            for (x, y) in [
+                (reported, expected),
+                (allocated, expected),
+                (allocated, reported),
+            ] {
+                assert!(x.to_bits().abs_diff(y.to_bits()) <= 8, "{x} vs {y}");
+            }
+        }
     }
 }
