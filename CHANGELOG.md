@@ -5,7 +5,7 @@ All notable changes to `actuarial-core` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.3] - 2026-12-15
 
 ### Performance
 
@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Verification
 
 - Add a standalone 256-bit MPFR differential suite and cross-module invariant tests.
+- Exercise 64-dimensional dependence, seeded severity round trips, extreme aggregate-loss scales, and portable reference probabilities on each CI platform.
 
 ### Fixed
 
