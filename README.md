@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/SinisterRob/actuarial-core/main/assets/banner.png" />
+  <img src="https://raw.githubusercontent.com/SinisterRob/actuarial-core/main/assets/banner-light.png" alt="" width="100%" />
+</picture>
+
 # actuarial-core — Shared Numerical & Risk Primitives for Actuarial Kernels
 
 `actuarial-core` is the shared pure-Rust foundation underneath the standalone P&C actuarial kernel family (`reserving-kernels`, `pricing-kernels`, `reinsurance-kernels`, `esg-kernels`) and `lossflow`.
