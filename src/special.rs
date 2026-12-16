@@ -602,6 +602,9 @@ pub fn gamma_q(a: f64, x: f64) -> f64 {
     if x == 0.0 {
         return 1.0;
     }
+    if a == 1.0 {
+        return (-x).exp();
+    }
     if x.is_infinite() {
         return 0.0;
     }
@@ -622,6 +625,9 @@ pub fn log_gamma_q(a: f64, x: f64) -> f64 {
     }
     if x == 0.0 {
         return 0.0;
+    }
+    if a == 1.0 {
+        return -x;
     }
     if x.is_infinite() {
         return f64::NEG_INFINITY;
@@ -745,6 +751,9 @@ pub fn gamma_p(a: f64, x: f64) -> f64 {
     }
     if x <= 0.0 {
         return 0.0;
+    }
+    if a == 1.0 {
+        return -(-x).exp_m1();
     }
     if x.is_infinite() {
         return 1.0;

@@ -565,7 +565,47 @@ impl SeverityDistribution {
 
     /// Cumulative distribution function `F(x) = P(X <= x)`.
     pub fn cdf(&self, x: f64) -> f64 {
-        1.0 - self.survival(x)
+        // Subtracting survival from one loses the entire lower tail when
+        // survival rounds to one. Evaluate the smaller probability directly.
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return 1.0;
+        }
+        match self {
+            Self::Lognormal { mu, sigma } => normal_cdf((x.ln() - mu) / sigma),
+            Self::Gamma { shape, scale } => gamma_p(*shape, x / scale),
+            Self::MixedExponential { weights, means } => crate::numerics::compensated_sum(
+                weights
+                    .iter()
+                    .zip(means)
+                    .map(|(&w, &m)| -w * (-x / m).exp_m1()),
+            )
+            .clamp(0.0, 1.0),
+            Self::SingleParameterPareto { alpha, theta } => {
+                if x <= *theta {
+                    0.0
+                } else {
+                    -(-alpha * ((x - theta) / theta).ln_1p()).exp_m1()
+                }
+            }
+            Self::Weibull { shape, scale } => -(-(x / scale).powf(*shape)).exp_m1(),
+            Self::Loglogistic { alpha, beta } => {
+                let odds = (x / beta).powf(*alpha);
+                if odds <= 1.0 {
+                    odds / (1.0 + odds)
+                } else {
+                    1.0 / (1.0 + odds.recip())
+                }
+            }
+            Self::Exponential { .. } | Self::Pareto { .. } | Self::GeneralizedPareto { .. } => {
+                -self.ln_survival(x).exp_m1()
+            }
+        }
     }
 
     /// Probability density function `f(x)`.
@@ -1168,31 +1208,29 @@ impl SeverityDistribution {
             Self::Weibull { shape, scale } => scale * (-(-p).ln_1p()).powf(1.0 / shape),
             Self::Loglogistic { alpha, beta } => beta * (p / (1.0 - p)).powf(1.0 / alpha),
             Self::Gamma { .. } | Self::MixedExponential { .. } => {
-                // Monotone bisection on F(x) = 1 - S(x) = p with scale-relative bracket and tol.
-                let mut lo = 0.0_f64;
-                let mut hi = self
-                    .unbounded_mean()
-                    .unwrap_or(1.0)
-                    .max(f64::MIN_POSITIVE * 1e6);
-                while self.cdf(hi) < p && hi < f64::MAX / 4.0 {
-                    lo = hi;
-                    hi *= 2.0;
-                }
-                if self.cdf(hi) < p {
+                // Nonnegative IEEE-754 encodings preserve numeric order. Bisection
+                // over the encodings also reaches subnormals within 63 steps.
+                let below = |x| {
+                    if p <= 0.5 {
+                        self.cdf(x) < p
+                    } else {
+                        self.survival(x) > 1.0 - p
+                    }
+                };
+                if below(f64::MAX) {
                     return Err(CoreError::NotFinite);
                 }
-                for _ in 0..120 {
-                    let mid = f64::midpoint(lo, hi);
-                    if self.cdf(mid) < p {
+                let mut lo = 0_u64;
+                let mut hi = f64::MAX.to_bits();
+                while hi - lo > 1 {
+                    let mid = lo + (hi - lo) / 2;
+                    if below(f64::from_bits(mid)) {
                         lo = mid;
                     } else {
                         hi = mid;
                     }
-                    if hi - lo <= 1e-13 * hi.max(f64::MIN_POSITIVE) {
-                        break;
-                    }
                 }
-                f64::midpoint(lo, hi)
+                f64::from_bits(hi)
             }
         };
         if !q.is_finite() {

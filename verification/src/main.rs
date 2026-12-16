@@ -1,0 +1,179 @@
+//! Deterministic differential checks. Only the final reference is rounded to f64.
+use actuarial_core::{
+    aggregate_loss::FrequencyDistribution as F,
+    distribution::{mean, std_dev},
+    frequency::{frequency_cdf, frequency_pmf},
+    linalg::cholesky_solve,
+    severity::SeverityDistribution as S,
+    special::{gamma_p, normal_cdf},
+};
+use rug::Float;
+use serde_json::json;
+
+fn mp(x: f64) -> Float {
+    Float::with_val(256, x)
+}
+
+fn main() {
+    let mut rows = Vec::new();
+    let mut failures = 0;
+    let mut check = |method: &str, case: String, actual: f64, reference: Float, budget: u64| {
+        let expected = reference.to_f64();
+        let ulp = actual.to_bits().abs_diff(expected.to_bits());
+        let pass =
+            actual.is_finite() && expected.is_finite() && (actual == expected || ulp <= budget);
+        failures += usize::from(!pass);
+        rows.push(json!({"method":method,"case":case,"actual":actual,"reference":expected,"ulp":ulp,"budget":budget,"pass":pass}));
+    };
+    for i in [0, 1, 2, 5, 10, 20, 30, 40, 50, 52] {
+        let h = 2f64.powi(-i);
+        let theta = 1. + h;
+        let expected = mp(2.) - (mp(2.).ln() / theta).exp();
+        check(
+            "gumbel_upper",
+            i.to_string(),
+            actuarial_core::copulas::gumbel_upper_tail_dependence(theta).unwrap(),
+            expected,
+            8,
+        );
+        let layer = S::exponential(1.).layer_expected_loss(1., h).unwrap();
+        check(
+            "layer",
+            i.to_string(),
+            layer,
+            -mp(-1.).exp() * mp(-h).exp_m1(),
+            8,
+        );
+        let integral =
+            actuarial_core::quadrature::integrate_finite(|x| (-x).exp(), 0., h, &[], 1e-14)
+                .unwrap();
+        check("quadrature", i.to_string(), integral, -mp(-h).exp_m1(), 16);
+        let weights =
+            actuarial_core::distortions::esscher_weights(&[0., 1.], &[0.5, 0.5], h).unwrap();
+        check(
+            "esscher",
+            i.to_string(),
+            weights[1],
+            mp(1.) / (mp(1.) + mp(-h).exp()),
+            8,
+        );
+    }
+    for scale in [1e-100, 1., 1e100, 1e308] {
+        use actuarial_core::fitting::{SeverityFamily, SeverityObservation as O, fit_severity_mle};
+        let x = [scale, scale * 0.5, scale * 0.75];
+        let estimate = fit_severity_mle(&x.map(O::uncensored), SeverityFamily::Exponential)
+            .ok()
+            .and_then(|fit| fit.distribution.unbounded_mean())
+            .unwrap_or(f64::NAN);
+        check(
+            "exponential_mle",
+            format!("{scale:e}"),
+            estimate,
+            (mp(x[0]) + x[1] + x[2]) / 3.,
+            8,
+        );
+    }
+    for exponent in [-500, -200, -100, -60, -55, -40, -20, -10, -3, 0, 1, 3, 5] {
+        let x = 2f64.powi(exponent);
+        let c = exponent.to_string();
+        let exp_cdf = -mp(-x).exp_m1();
+        let lomax = -(-mp(x).ln_1p() * 2.0_f64).exp_m1();
+        let odds = mp(x).square();
+        for (name, dist, reference, budget) in [
+            ("exponential", S::exponential(1.), exp_cdf.clone(), 8),
+            (
+                "mixture",
+                S::mixed_exponential([0.25, 0.75], [1., 2.]),
+                exp_cdf.clone() * 0.25 - mp(-x / 2.).exp_m1() * 0.75,
+                8,
+            ),
+            ("pareto", S::pareto(2., 1.), lomax, 8),
+            ("gpd", S::gpd(1., 1.), mp(x) / (mp(x) + 1.), 8),
+            ("weibull", S::weibull(2., 1.), -(-odds.clone()).exp_m1(), 8),
+            (
+                "loglogistic",
+                S::loglogistic(2., 1.),
+                odds.clone() / (odds + 1.),
+                8,
+            ),
+            ("gamma", S::gamma(1., 1.), exp_cdf.clone(), 8),
+        ] {
+            check(name, c.clone(), dist.cdf(x), reference, budget);
+        }
+        check(
+            "exp_lev",
+            c.clone(),
+            S::exponential(1.).limited_expected_value(x).unwrap(),
+            exp_cdf.clone(),
+            8,
+        );
+        check("gamma_p_1", c, gamma_p(1., x), exp_cdf, 8);
+    }
+    for x in [-8., -4., -1., 0., 1., 4., 8.] {
+        let tail = (mp(-x) / mp(2.).sqrt()).erfc() / 2.;
+        check("normal", x.to_string(), normal_cdf(x), tail, 128);
+    }
+    // Poisson recurrence instead of the production special-function formulas.
+    for lambda in [0.125, 1., 4., 16.] {
+        let freq = F::poisson(lambda);
+        let mut p = mp(-lambda).exp();
+        let mut cumulative = mp(0.);
+        for k in 0..=32 {
+            cumulative += &p;
+            check(
+                "poisson_pmf",
+                format!("{lambda}/{k}"),
+                frequency_pmf(freq, k).unwrap(),
+                p.clone(),
+                512,
+            );
+            check(
+                "poisson_cdf",
+                format!("{lambda}/{k}"),
+                frequency_cdf(freq, k).unwrap(),
+                cumulative.clone(),
+                512,
+            );
+            p *= lambda;
+            p /= k + 1;
+        }
+    }
+    for exponent in [-450, -40, 0, 40, 450] {
+        let scale = 2f64.powi(exponent);
+        let x = [1e16, 1., -1e16, 3., -2., 1.].map(|x| x * scale);
+        let mu = x.iter().fold(mp(0.), |s, &v| s + v) / 6.0_f64;
+        let var = x.iter().fold(mp(0.), |s, &v| s + (mp(v) - &mu).square()) / 5.0_f64;
+        check("mean", exponent.to_string(), mean(&x).unwrap(), mu, 8);
+        check(
+            "sd",
+            exponent.to_string(),
+            std_dev(&x).unwrap(),
+            var.sqrt(),
+            8,
+        );
+        let a = [4., 1., 1., 3.].map(|v| v * scale);
+        let b = [scale, 2. * scale];
+        let solution = cholesky_solve(&a, 2, &b).unwrap();
+        let det = mp(a[0]) * a[3] - mp(a[1]) * a[2];
+        for (i, target) in [
+            mp(b[0]) * a[3] - mp(b[1]) * a[1],
+            mp(b[1]) * a[0] - mp(b[0]) * a[2],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            check(
+                "cholesky",
+                format!("{exponent}/{i}"),
+                solution[i],
+                target / &det,
+                8,
+            );
+        }
+    }
+    println!("{}", json!(rows));
+    if failures > 0 {
+        eprintln!("{failures} checks exceeded their budgets");
+        std::process::exit(1);
+    }
+}

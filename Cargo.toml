@@ -11,6 +11,7 @@ homepage = "https://sinisterrob.github.io"
 documentation = "https://docs.rs/actuarial-core"
 readme = "README.md"
 exclude = [
+    "verification/",
     ".claude/",
     ".github/",
     ".githooks/",

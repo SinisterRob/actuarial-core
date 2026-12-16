@@ -434,8 +434,9 @@ fn validate_and_sum_lines(lines: &[&[f64]]) -> Result<(usize, usize, Vec<f64>), 
         if col.len() != n {
             return Err(CoreError::ShapeMismatch);
         }
-        validate_finite_slice(col)?;
     }
+    // Nonfinite inputs propagate through every sum, including the scaled
+    // overflow retry. Validate the totals once instead of rescanning each line.
     // Avoid an accumulator per scenario. Two terms already round just once.
     let total: Vec<_> = match lines {
         [one] => one.to_vec(),

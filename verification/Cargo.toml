@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "core-oracle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+actuarial-core = { path = ".." }
+rug = { version = "1.30", default-features = false, features = ["float"] }
+gmp-mpfr-sys = { version = "1.7", default-features = false, features = ["mpfr"] }
+serde_json = "1"
+
+[features]
+system = ["gmp-mpfr-sys/use-system-libs"]

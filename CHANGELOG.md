@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- Avoid redundant validation passes over portfolio lines while preserving nonfinite-input rejection.
+
+### Verification
+
+- Add a standalone 256-bit MPFR differential suite and cross-module invariant tests.
+
 ### Fixed
 
+- Preserve small severity probabilities and improve Gamma and mixed-exponential quantiles in both tails.
+- Stabilize Gumbel upper-tail dependence near independence and exponential fitting at extreme scales.
 - Use a shared compensated mean for empirical distributions and Euler allocations. Full-interval RVaR and zero-threshold TVaR now return zero capital even with signed cancellation.
 - Preserve small line contributions when aggregating opposing exposures. Reject nonfinite Euler results and retry overflowing sums with power-of-two scaling.
 - Stabilize dispersion and correlation for large offsets, and compensate aggregate loss moments without renormalizing truncated distributions.

@@ -353,7 +353,9 @@ pub fn gumbel_upper_tail_dependence(theta: f64) -> Result<f64, CoreError> {
             "Gumbel parameter theta must be >= 1.0",
         ));
     }
-    Ok(2.0 - 2.0_f64.powf(1.0 / theta))
+    // Factor out 2 before subtracting so theta close to 1 retains its small tail.
+    let exponent = ((1.0 - theta) / theta) * std::f64::consts::LN_2;
+    Ok(-2.0 * exponent.exp_m1())
 }
 
 /// Draw `ln V` for a positive `α`-stable random variable (`α ∈ (0, 1]`) via

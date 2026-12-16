@@ -203,9 +203,9 @@ fn compute_gof(
         .filter(|o| !o.right_censored)
         .map(|o| {
             let u = if o.left_truncation > 0.0 {
-                let s_d = dist.survival(o.left_truncation);
-                if s_d > 0.0 {
-                    1.0 - dist.survival(o.amount) / s_d
+                let log_d = dist.ln_survival(o.left_truncation);
+                if log_d.is_finite() {
+                    -(dist.ln_survival(o.amount) - log_d).exp_m1()
                 } else {
                     1.0
                 }
@@ -317,8 +317,15 @@ pub fn fit_severity_mle(
     // Closed-form exact MLE for Exponential under arbitrary truncation & censoring:
     // θ̂ = sum_i (x_i - d_i) / n_uncensored.
     if family == SeverityFamily::Exponential {
-        let sum_excess: f64 = obs.iter().map(|o| o.amount - o.left_truncation).sum();
-        let mean = sum_excess / n_uncensored as f64;
+        let excess = obs.iter().map(|o| o.amount - o.left_truncation);
+        let sum = crate::numerics::compensated_sum(excess.clone());
+        let n = n_uncensored as f64;
+        let mean = if sum.is_finite() {
+            sum / n
+        } else {
+            // Divide before summation only if the unscaled exposure overflowed.
+            crate::numerics::compensated_sum(excess.map(|x| x / n))
+        };
         if !(mean > 0.0) || !mean.is_finite() {
             return Err(CoreError::NonPositive("exponential MLE mean"));
         }
