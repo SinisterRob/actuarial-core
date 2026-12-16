@@ -356,7 +356,11 @@ impl DeterministicRng {
         if shape < 1.0 {
             let g = self.sample_gamma_ge1(shape + 1.0);
             let u = self.next_open01();
-            return g * u.powf(1.0 / shape) * scale;
+            let boost = u.powf(1.0 / shape);
+            if boost > 0.0 {
+                return g * boost * scale;
+            }
+            return (g.ln() + u.ln() / shape + scale.ln()).exp();
         }
         self.sample_gamma_ge1(shape) * scale
     }
@@ -383,8 +387,12 @@ impl DeterministicRng {
     }
 
     /// Marsaglia & Tsang (2000) Gamma(`shape`, 1) draw for `shape >= 1.0`.
+    /// Delegates to [`Self::sample_gamma`] if `shape < 1.0` or non-finite.
     #[inline]
     pub fn sample_gamma_ge1(&mut self, shape: f64) -> f64 {
+        if !(shape >= 1.0) || !shape.is_finite() {
+            return self.sample_gamma(shape, 1.0);
+        }
         let d = shape - (1.0 / 3.0);
         let c = (1.0 / 3.0) / d.sqrt();
         loop {
@@ -607,6 +615,14 @@ impl DeterministicRng4 {
         shapes: [f64; 4],
         fallback: &mut DeterministicRng,
     ) -> [f64; 4] {
+        if shapes.iter().any(|&s| !(s >= 1.0) || !s.is_finite()) {
+            return [
+                fallback.sample_gamma(shapes[0], 1.0),
+                fallback.sample_gamma(shapes[1], 1.0),
+                fallback.sample_gamma(shapes[2], 1.0),
+                fallback.sample_gamma(shapes[3], 1.0),
+            ];
+        }
         let d = [
             shapes[0] - (1.0 / 3.0),
             shapes[1] - (1.0 / 3.0),

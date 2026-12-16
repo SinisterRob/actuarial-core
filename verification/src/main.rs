@@ -7,7 +7,7 @@ use actuarial_core::{
     frequency::{ZeroModifiedFrequency, frequency_cdf, frequency_pmf},
     linalg::{cholesky_solve, jacobi_eigen_symmetric, solve_general},
     severity::SeverityDistribution as S,
-    special::{gamma_p, normal_cdf},
+    special::{gamma_p, ln_gamma_ratio, normal_cdf},
 };
 use rug::{Float, ops::Pow};
 use serde_json::json;
@@ -274,6 +274,19 @@ fn main() {
         let lam_hi = (mp(3.0) + &disc) * scale;
         check("jacobi_eig_lo", exp.to_string(), eig[0], lam_lo, 16);
         check("jacobi_eig_hi", exp.to_string(), eig[1], lam_hi, 16);
+    }
+    // Sprint 3 MPFR checks: ln_gamma_ratio across the Stirling switch (a = 32) and large a.
+    for a in [0.5_f64, 10.0, 31.999, 32.0, 100.0, 999.999, 1000.0, 1e6] {
+        for b in [0.5_f64, 2.5] {
+            let ref_val = mp(a + b).ln_gamma() - mp(a).ln_gamma();
+            check(
+                "ln_gamma_ratio",
+                format!("{a}/{b}"),
+                ln_gamma_ratio(a, b),
+                ref_val,
+                64,
+            );
+        }
     }
     println!("{}", json!(rows));
     if failures > 0 {

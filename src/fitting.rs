@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::numerics::Compensated;
 use crate::optimize::nelder_mead;
 use crate::severity::SeverityDistribution;
 
@@ -162,8 +163,22 @@ pub fn severity_log_likelihood(
     obs: &[SeverityObservation],
 ) -> Result<f64, CoreError> {
     dist.validate()?;
-    let mut ll = 0.0;
+    let mut ll = Compensated::new();
     for o in obs {
+        if !o.amount.is_finite() || !o.left_truncation.is_finite() {
+            return Err(CoreError::NotFinite);
+        }
+        if o.amount <= 0.0 {
+            return Err(CoreError::NonPositive("observation amount"));
+        }
+        if o.left_truncation < 0.0 {
+            return Err(CoreError::Negative);
+        }
+        if o.amount < o.left_truncation {
+            return Err(CoreError::InvalidParameter(
+                "observation amount must be >= left_truncation",
+            ));
+        }
         let mut contrib = if o.right_censored {
             dist.ln_survival(o.amount)
         } else {
@@ -179,9 +194,9 @@ pub fn severity_log_likelihood(
             }
             contrib -= ln_s_trunc;
         }
-        ll += contrib;
+        ll.add(contrib);
     }
-    Ok(ll)
+    Ok(ll.value())
 }
 
 /// Compute KS and Anderson–Darling statistics on uncensored observations (evaluating
@@ -233,7 +248,7 @@ fn compute_gof(
     let mf = m as f64;
 
     let mut ks = 0.0_f64;
-    let mut ad_sum = 0.0_f64;
+    let mut ad_sum = Compensated::new();
     for (i, &ui) in u_vals.iter().enumerate() {
         let emp_hi = (i + 1) as f64 / mf;
         let emp_lo = i as f64 / mf;
@@ -241,9 +256,9 @@ fn compute_gof(
 
         let u_rev = u_vals[m - 1 - i];
         let coeff = (2 * i + 1) as f64;
-        ad_sum += coeff * (ui.ln() + (1.0 - u_rev).ln());
+        ad_sum.add(coeff * (ui.ln() + (-u_rev).ln_1p()));
     }
-    let ad = -mf - ad_sum / mf;
+    let ad = -mf - ad_sum.value() / mf;
 
     GoodnessOfFit {
         log_likelihood,

@@ -5,6 +5,19 @@ All notable changes to `actuarial-core` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] - 2026-12-16
+
+### Fixed
+
+- **`layers`**: reject subnormal `sigma` values whose `1 / sigma` overflows in `LognormalLayerModel::try_new`; eliminate prefix-sum cancellation in `LognormalLayerSampler::simulated_layer` and intermediate `(n - k) * limit` overflow in `simulated_lev`.
+- **`rng` & `copulas`**: guard `DeterministicRng::sample_gamma_ge1`, `DeterministicRng4::sample_gamma_ge1_x4`, and `copulas::sample_ln_gamma` against `shape < 1` / non-positive / non-finite shapes (eliminating `NaN` returns and infinite loops); avoid premature `u^(1/shape)` underflow in `sample_gamma`.
+- **`fitting`**: validate observation finiteness, positivity, and `amount >= left_truncation` in `severity_log_likelihood`, compensate log-likelihood and Anderson–Darling sums, and use `(-u_rev).ln_1p()` in `compute_gof`.
+- **`special`**: lower the `ln_gamma_ratio` Stirling switch from `a = 1000` to `a = 32` with the `z^-7` term, eliminating 100× cancellation near `a = 1000` and passing `cargo +nightly miri test --lib` (31/31).
+
+### Verification
+
+- Expanded `tests/core_audit.rs` to 19 adversarial regressions (`100 / 100` locked tests), `verification/` to 530 256-bit MPFR checks, and verified `cargo +nightly miri test --locked --lib` (`31 / 31` passed).
+
 ## [0.2.4] - 2026-12-16
 
 ### Fixed

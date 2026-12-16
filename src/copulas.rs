@@ -82,6 +82,9 @@ pub fn student_t_tail_dependence(nu: f64, rho: f64) -> Result<f64, CoreError> {
 ///   small `shape` (e.g. Clayton frailty `shape = 1/θ` with `θ >> 200`), where
 ///   the linear-domain product underflows to zero.
 pub fn sample_ln_gamma(rng: &mut DeterministicRng, shape: f64) -> f64 {
+    if !(shape > 0.0) || !shape.is_finite() {
+        return f64::NAN;
+    }
     if shape < 1.0 {
         let ln_g = sample_ln_gamma_ge1(rng, shape + 1.0);
         let ln_u = rng.next_open01().ln();

@@ -34,6 +34,16 @@ On unmodified `907cdcd`, the [13 Sprint 1 audit tests](../tests/core_audit.rs) r
 | **AC11** | `pricing` + internal | [Optimization](../src/optimize.rs): `brent_minimize` overflowed `b - a` on `[-1e308, 1e308]`, and `nelder_mead` used an absolute `max_span <= tol.sqrt()` check that could never converge when coordinates sit at `1e16`. | Use `0.5 * b - 0.5 * a` in `brent_minimize` and scale-relative `|a - b| / max(|a|, |b|, 1)` in `nelder_mead`. |
 | **AC12** | `pricing`, `reserving`, `esg` | [Linear algebra](../src/linalg.rs): `solve_general` could misclassify an overflowing elimination multiplier as singular; `serde_json` dev-dep in `Cargo.lock` failed `cargo deny check`. | Reject non-finite `factor` with `NotFinite` in `solve_general`, add `solve_general` and `jacobi_eigen_symmetric` 256-bit MPFR checks, and refresh dev-dependency `serde_json` to `>= 1.0.157`. |
 
+## Sprint 3: What changed and why (AC13–AC17)
+
+| ID | Callers | Reproducer or contract | Resolution |
+| --- | --- | --- | --- |
+| **AC13** | `reserving` | [Lognormal layers](../src/layers.rs): `LognormalLayerModel::try_new(1000.0, 1e-315)` accepted subnormal `sigma` whose `inv_sigma` overflowed to `+inf`; `LognormalLayerSampler::simulated_layer` differenced `simulated_lev(top) - simulated_lev(att)`, cancelling `prefix_sums` on high thin layers; `simulated_lev` could overflow `(n - k) * limit` before dividing by `n`. | Validate `inv_sigma` and `pdf_scale` finiteness in `try_new`, evaluate `simulated_layer` directly over `[k_a..k_t)` and `[k_t..n)` with compensated sums, and scale `(n - k) * inv_n` before multiplying by `limit`. |
+| **AC14** | `reserving` | [RNG gamma samplers](../src/rng.rs): public `sample_gamma_ge1(0.3)` and `sample_gamma_ge1_x4` returned `NaN` or looped on `shape < 1` / invalid shapes; `sample_gamma` underflowed `u.powf(1/shape)` for tiny shapes. | Guard `!(shape >= 1.0) \|\| !shape.is_finite()` by delegating to `sample_gamma`; fall back to log-space `exp(ln g + ln u / shape + ln scale)` when `u.powf(1/shape) == 0`. |
+| **AC15** | Public API | [Severity fitting](../src/fitting.rs): `severity_log_likelihood` did not validate observations (`NaN` returned `Ok(-inf)`, `amount < left_truncation` returned finite bogus log-likelihood); `compute_gof` used `(1 - u_rev).ln()` and uncompensated sums. | Validate every observation in `severity_log_likelihood`, compensate log-likelihood and Anderson–Darling sums, and use `(-u_rev).ln_1p()`. |
+| **AC16** | `reserving` | [Copula frailty](../src/copulas.rs): public `sample_ln_gamma` returned `NaN`/looped on `shape <= 0` or non-finite `shape`. | Return `f64::NAN` immediately when `!(shape > 0.0) \|\| !shape.is_finite()`. |
+| **AC17** | all 4 kernels | [Special functions](../src/special.rs): `cargo +nightly miri test --lib` exposed ~2000× libm error amplification in `ln_gamma_ratio(999.999, 0.5)` from differencing `ln_gamma(a + b) - ln_gamma(a)` below `a = 1000`. | Lower the Stirling switch to `a >= 32` with the `z^-7` term (truncation `< 3e-17`); `cargo +nightly miri test --locked --lib` now passes **31 / 31** and all 16 `ln_gamma_ratio` MPFR checks pass. |
+
 ## Verification & downstream isolation
 
 - **Unit & regression tests**: `94 passed, 0 failed` (`80` baseline + `13` in `tests/core_audit.rs` + `1` new invariant test in `tests/invariants.rs`).

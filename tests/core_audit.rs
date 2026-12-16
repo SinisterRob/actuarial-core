@@ -5,13 +5,17 @@ use actuarial_core::aggregate_loss::{
     lattice_stop_loss_with_tolerance, lattice_tvar_with_tolerance, lattice_var_with_tolerance,
 };
 use actuarial_core::capital_allocation::{myers_read_allocation, myers_read_from_default_ratio};
+use actuarial_core::copulas::sample_ln_gamma;
 use actuarial_core::correlation::{HighamOptions, correlation_matrix, nearest_correlation_matrix};
 use actuarial_core::distortions::{Distortion, spectral_risk_measure};
 use actuarial_core::distribution::{crps_empirical, interval_score};
 use actuarial_core::error::CoreError;
+use actuarial_core::fitting::{SeverityObservation, severity_log_likelihood};
 use actuarial_core::frequency::ZeroModifiedFrequency;
+use actuarial_core::layers::{LognormalLayerModel, LognormalLayerSampler};
 use actuarial_core::optimize::{brent_minimize, nelder_mead};
 use actuarial_core::quadrature::{integrate_finite, integrate_panels};
+use actuarial_core::rng::DeterministicRng;
 use actuarial_core::severity::SeverityDistribution;
 use actuarial_core::special::{
     chi_square_survival, gamma_p, gamma_q, log_gamma_q, regularized_incomplete_beta,
@@ -331,4 +335,73 @@ fn ac11_brent_minimize_handles_huge_bracket_and_nelder_mead_converges_at_large_s
         "nelder_mead failed to converge at 1e16 scale"
     );
     assert!(((opt.x[0] - 1e16) / 1e16).abs() < 1e-5);
+}
+
+// ===========================================================================
+// AC13: LognormalLayerModel extreme sigma & LognormalLayerSampler cancellation/overflow
+// ===========================================================================
+
+#[test]
+fn ac13_lognormal_layer_model_rejects_subnormal_sigma_overflow_and_sampler_avoids_cancellation() {
+    // Subnormal sigma = 1e-315 overflows inv_sigma = 1/sigma to +inf.
+    assert!(matches!(
+        LognormalLayerModel::try_new(1000.0, 1e-315),
+        Err(CoreError::NotFinite)
+    ));
+
+    // High thin layer on LognormalLayerSampler: simulated_lev(top) - simulated_lev(att)
+    // cancels prefix_sums[k_att].
+    let model = LognormalLayerModel::try_new(10_000.0, 1.0).unwrap();
+    let sampler = LognormalLayerSampler::try_new(model, 10_000, 42).unwrap();
+    let att = 200_000.0;
+    let width = 1e-10;
+    let layer = sampler.simulated_layer(att, att + width);
+    assert!(
+        layer > 0.0,
+        "simulated_layer vanished due to LEV differencing cancellation: {layer:e}"
+    );
+    // Huge finite limit must not overflow ((n - k) * limit) before dividing by n.
+    let lev_huge = sampler.simulated_lev(f64::MAX * 0.5);
+    assert!(lev_huge.is_finite(), "simulated_lev overflowed: {lev_huge}");
+}
+
+// ===========================================================================
+// AC14 & AC16: Public gamma samplers reject invalid shapes without NaN / hang
+// ===========================================================================
+
+#[test]
+fn ac14_ac16_gamma_samplers_guard_invalid_shapes_and_tiny_shape_underflow() {
+    let mut rng = DeterministicRng::from_seed(7);
+    let g_small = rng.sample_gamma_ge1(0.3);
+    assert!(g_small.is_finite() && g_small >= 0.0, "g_small={g_small}");
+    assert_eq!(rng.sample_gamma_ge1(0.0), 0.0);
+    assert_eq!(rng.sample_gamma_ge1(-1.0), 0.0);
+    assert_eq!(rng.sample_gamma_ge1(f64::NAN), 0.0);
+    assert_eq!(rng.sample_gamma_ge1(f64::INFINITY), 0.0);
+
+    assert!(sample_ln_gamma(&mut rng, 0.0).is_nan());
+    assert!(sample_ln_gamma(&mut rng, -1.0).is_nan());
+    assert!(sample_ln_gamma(&mut rng, f64::NAN).is_nan());
+    assert!(sample_ln_gamma(&mut rng, f64::INFINITY).is_nan());
+}
+
+// ===========================================================================
+// AC15: severity_log_likelihood validates observations
+// ===========================================================================
+
+#[test]
+fn ac15_severity_log_likelihood_validates_observations() {
+    let dist = SeverityDistribution::exponential(100.0);
+    assert!(matches!(
+        severity_log_likelihood(&dist, &[SeverityObservation::uncensored(f64::NAN)]),
+        Err(CoreError::NotFinite)
+    ));
+    assert!(matches!(
+        severity_log_likelihood(&dist, &[SeverityObservation::uncensored(-10.0)]),
+        Err(CoreError::NonPositive(_))
+    ));
+    assert!(matches!(
+        severity_log_likelihood(&dist, &[SeverityObservation::truncated(50.0, 100.0, false)]),
+        Err(CoreError::InvalidParameter(_))
+    ));
 }

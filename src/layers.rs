@@ -8,6 +8,7 @@
 //! $O(\log N)$ layer queries.
 
 use crate::error::CoreError;
+use crate::numerics::Compensated;
 use crate::rng::{DeterministicRng, MAX_SIMULATION_SAMPLES};
 use crate::severity::{lognormal_layer, lognormal_lev};
 
@@ -130,15 +131,17 @@ impl LognormalLayerModel {
             return Err(CoreError::NonPositive("lognormal sigma"));
         }
         let log_mean = mean.ln() - 0.5 * sigma * sigma;
-        if !log_mean.is_finite() {
+        let inv_sigma = 1.0 / sigma;
+        let pdf_scale = INV_SQRT_TAU / sigma;
+        if !log_mean.is_finite() || !inv_sigma.is_finite() || !pdf_scale.is_finite() {
             return Err(CoreError::NotFinite);
         }
         Ok(Self {
             mean,
             sigma,
-            inv_sigma: 1.0 / sigma,
+            inv_sigma,
             log_mean,
-            pdf_scale: INV_SQRT_TAU / sigma,
+            pdf_scale,
         })
     }
 
@@ -325,10 +328,11 @@ impl LognormalLayerSampler {
         }
         let z_thresh = (limit.ln() - self.model.log_mean) * self.model.inv_sigma;
         let k = self.sorted_normals.partition_point(|&z| z < z_thresh);
-        (self.prefix_sums[k] + ((n - k) as f64) * limit) * self.inv_n
+        self.prefix_sums[k] * self.inv_n + ((n - k) as f64 * self.inv_n) * limit
     }
 
-    /// Simulated expected loss in the layer `(attachment, top]` in $O(\log N)$.
+    /// Simulated expected loss in the layer `(attachment, top]` in $O(\log N)$
+    /// without `LEV(top) - LEV(attachment)` prefix-sum cancellation.
     #[inline]
     pub fn simulated_layer(&self, attachment: f64, top: f64) -> f64 {
         if attachment.is_nan() || top.is_nan() {
@@ -338,6 +342,47 @@ impl LognormalLayerSampler {
         if top <= att {
             return 0.0;
         }
-        (self.simulated_lev(top) - self.simulated_lev(att)).max(0.0)
+        let n = self.sorted_normals.len();
+        let k_a = if att == 0.0 {
+            0
+        } else {
+            let z_a = (att.ln() - self.model.log_mean) * self.model.inv_sigma;
+            self.sorted_normals.partition_point(|&z| z < z_a)
+        };
+        if k_a >= n {
+            return 0.0;
+        }
+        if !top.is_finite() {
+            let mut sum = Compensated::new();
+            if n - k_a <= 64 {
+                for &z in &self.sorted_normals[k_a..] {
+                    sum.add(((self.model.log_mean + self.model.sigma * z).exp() - att).max(0.0));
+                }
+            } else {
+                sum.add(self.prefix_sums[n] - self.prefix_sums[k_a]);
+                sum.add(-((n - k_a) as f64) * att);
+            }
+            return (sum.value() * self.inv_n).max(0.0);
+        }
+        let z_t = (top.ln() - self.model.log_mean) * self.model.inv_sigma;
+        let k_t = self.sorted_normals.partition_point(|&z| z < z_t).max(k_a);
+        let width = top - att;
+        let capped = ((n - k_t) as f64 * self.inv_n) * width;
+        if k_a == k_t {
+            return capped.max(0.0);
+        }
+        let interior = if k_t - k_a <= 64 {
+            let mut sum = Compensated::new();
+            for &z in &self.sorted_normals[k_a..k_t] {
+                sum.add(
+                    ((self.model.log_mean + self.model.sigma * z).exp() - att).clamp(0.0, width),
+                );
+            }
+            sum.value() * self.inv_n
+        } else {
+            ((self.prefix_sums[k_t] - self.prefix_sums[k_a]) - ((k_t - k_a) as f64) * att)
+                * self.inv_n
+        };
+        (interior.max(0.0) + capped).min(width)
     }
 }

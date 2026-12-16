@@ -141,21 +141,22 @@ pub fn ln_gamma(z: f64) -> f64 {
 /// `ln Γ(a + b) − ln Γ(a)` for `a, b > 0`, without the catastrophic
 /// cancellation of differencing two large `ln Γ` values when `a ≫ 1`.
 ///
-/// For `a ≥ 1000` the Stirling series (through `z⁻⁵`) is differenced
+/// For `a >= 32` the Stirling series (through `z⁻⁷`) is differenced
 /// analytically: `(a+b−½)·ln a + (a+b−½)·ln1p(b/a) − (a−½)·ln a − b + …`
-/// is rewritten as `b·ln a + (a+b−½)·ln1p(b/a) − b + Δ(1/(12z) − 1/(360z³) + 1/(1260z⁵))`,
-/// whose terms are all well conditioned (truncation error `< 1e-24`).
+/// is rewritten as `b·ln a + (a+b−½)·ln1p(b/a) − b + Δ(1/(12z) − 1/(360z³) + 1/(1260z⁵) − 1/(1680z⁷))`,
+/// whose terms are all well conditioned (truncation error `< 3e-17`).
 pub fn ln_gamma_ratio(a: f64, b: f64) -> f64 {
     if !(a > 0.0) || !(b > 0.0) || !a.is_finite() || !b.is_finite() {
         return f64::NAN;
     }
-    if a < 1000.0 {
+    if a < 32.0 {
         return ln_gamma(a + b) - ln_gamma(a);
     }
     let c = a + b;
     let tail = |z: f64| {
-        let z2 = z * z;
-        1.0 / (12.0 * z) - 1.0 / (360.0 * z * z2) + 1.0 / (1260.0 * z * z2 * z2)
+        let inv = 1.0 / z;
+        let inv2 = inv * inv;
+        inv * (1.0 / 12.0 - inv2 * (1.0 / 360.0 - inv2 * (1.0 / 1260.0 - inv2 / 1680.0)))
     };
     b * a.ln() + ((c - 0.5) * (b / a).ln_1p() - b) + (tail(c) - tail(a))
 }
