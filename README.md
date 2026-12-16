@@ -5,7 +5,7 @@
 
 # actuarial-core — Shared Numerical & Risk Primitives for Actuarial Kernels
 
-`actuarial-core` is the shared pure-Rust foundation underneath the standalone P&C actuarial kernel family (`reserving-kernels`, `pricing-kernels`, `reinsurance-kernels`, `esg-kernels`) and `lossflow`.
+`actuarial-core` provides shared numerical primitives for P&C libraries, including [pricing-kernels](https://github.com/SinisterRob/pricing-kernels) and [reserving-kernels](https://github.com/SinisterRob/reserving-kernels).
 
 It has `serde` as its only runtime dependency, forbids `unsafe` code (`#![forbid(unsafe_code)]`), and carries no external BLAS, LAPACK, or FFTW dependencies—so identical numerical routines run natively, in WebAssembly (`wasm32`), and inside Excel XLL bindings.
 
