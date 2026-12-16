@@ -427,8 +427,16 @@ impl SeverityDistribution {
                 "lognormal mean and CV must be strictly positive",
             ));
         }
-        let sigma = (cv * cv).ln_1p().sqrt();
-        let mu = mean.ln() - 0.5 * sigma * sigma;
+        let ln_1p_cv2 = if cv > 1e100 {
+            2.0 * cv.ln() + (1.0 / cv).powi(2).ln_1p()
+        } else {
+            (cv * cv).ln_1p()
+        };
+        let sigma = ln_1p_cv2.sqrt();
+        let mu = mean.ln() - 0.5 * ln_1p_cv2;
+        if !mu.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
+            return Err(CoreError::NotFinite);
+        }
         Ok(Self::Lognormal { mu, sigma })
     }
 
@@ -932,7 +940,18 @@ impl SeverityDistribution {
             }
             Self::Gamma { shape, scale } => {
                 let u = limit / scale;
-                shape * scale * gamma_p(shape + 1.0, u) + limit * gamma_q(*shape, u)
+                let p1 = gamma_p(shape + 1.0, u);
+                let term1 = if p1 == 0.0 {
+                    0.0
+                } else {
+                    let m = shape * scale;
+                    if m.is_finite() {
+                        m * p1
+                    } else {
+                        (shape.ln() + scale.ln() + p1.ln()).exp()
+                    }
+                };
+                term1 + limit * gamma_q(*shape, u)
             }
             Self::Weibull { shape, scale } => {
                 let a = 1.0 + 1.0 / shape;

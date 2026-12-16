@@ -19,7 +19,7 @@
 //!   against realized outcomes.
 
 use crate::error::CoreError;
-use crate::numerics::{Dispersion, checked_weighted_mean, scaled_mean};
+use crate::numerics::{Dispersion, checked_weighted_mean, compensated_sum, finite, scaled_mean};
 use crate::validate::validate_finite_slice;
 
 /// Borrowed view over an empirical reserve-distribution sample vector with
@@ -467,15 +467,19 @@ pub fn crps_empirical(draws: &[f64], observed: f64) -> Result<f64, CoreError> {
     }
     let xs = sorted(draws)?;
     let n = xs.len() as f64;
-    let term1 = xs.iter().map(|&x| (x - observed).abs()).sum::<f64>() / n;
-    let shift = xs[0];
-    let spread = xs
-        .iter()
-        .enumerate()
-        .map(|(k, &x)| (2.0 * k as f64 - n + 1.0) * (x - shift))
-        .sum::<f64>()
-        / (n * n);
-    Ok((term1 - spread).max(0.0))
+    let scale = xs[0].abs().max(xs[xs.len() - 1].abs()).max(observed.abs());
+    if scale == 0.0 {
+        return Ok(0.0);
+    }
+    let y = observed / scale;
+    let term1 = compensated_sum(xs.iter().map(|&x| (x / scale - y).abs())) / n;
+    let shift = xs[0] / scale;
+    let spread = compensated_sum(
+        xs.iter()
+            .enumerate()
+            .map(|(k, &x)| (2.0 * k as f64 - n + 1.0) * (x / scale - shift)),
+    ) / (n * n);
+    finite((term1 - spread).max(0.0) * scale)
 }
 
 /// Empirical Probability Integral Transform `F_hat(observed) = (1 / N) #{x_i <= observed}`
@@ -526,5 +530,5 @@ pub fn interval_score(draws: &[f64], observed: f64, alpha: f64) -> Result<f64, C
     };
     let width = upper - lower;
     let penalty = (2.0 / alpha) * ((lower - observed).max(0.0) + (observed - upper).max(0.0));
-    Ok(width + penalty)
+    finite(width + penalty)
 }

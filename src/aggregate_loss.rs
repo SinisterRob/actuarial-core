@@ -384,6 +384,12 @@ impl AggregateLossDistribution {
         max_missing_tail_fraction: f64,
         check_missing: bool,
     ) -> Result<(), CoreError> {
+        if !self.total_mass.is_finite() || !self.aliasing_error_estimate.is_finite() {
+            return Err(CoreError::NotFinite);
+        }
+        if self.total_mass < 0.0 || self.aliasing_error_estimate < 0.0 {
+            return Err(CoreError::Negative);
+        }
         let budget = (max_missing_tail_fraction * (1.0 - alpha)).max(MASS_ROUNDOFF_FLOOR);
         if check_missing && self.missing_mass() > budget {
             return Err(CoreError::InvalidParameter(
@@ -484,21 +490,22 @@ impl AggregateLossDistribution {
             return Ok(top);
         }
         self.check_tail_coverage(alpha, max_missing_tail_fraction, true)?;
-        let mut prev_cdf = 0.0_f64;
-        let mut integral = 0.0_f64;
+        let mut prev_cdf = Compensated::new();
+        let mut integral = Compensated::new();
         for (k, &pk) in self.pmf.iter().enumerate() {
-            let next_cdf = (prev_cdf + pk).min(1.0);
-            let lo = prev_cdf.max(alpha);
-            if next_cdf > lo {
-                integral += (next_cdf - lo) * (k as f64 * self.step);
+            let prev = prev_cdf.value().min(1.0);
+            prev_cdf.add(pk);
+            let next = prev_cdf.value().min(1.0);
+            let lo = prev.max(alpha);
+            if next > lo {
+                integral.add((next - lo) * (k as f64 * self.step));
             }
-            prev_cdf = next_cdf;
         }
         let tail = 1.0 - alpha;
-        let captured_tail = (prev_cdf - alpha).max(0.0);
+        let captured_tail = (prev_cdf.value().min(1.0) - alpha).max(0.0);
         let residual = (tail - captured_tail).max(0.0);
-        integral += residual * top;
-        Ok((integral / tail).min(top))
+        integral.add(residual * top);
+        finite((integral.value() / tail).min(top))
     }
 
     /// Net stop-loss premium `E[(S - retention)_+]` on the discretised grid,
@@ -532,22 +539,51 @@ impl AggregateLossDistribution {
             return Err(CoreError::Negative);
         }
         let top = self.top_of_support()?;
-        let mut premium = 0.0;
-        let mut below = 0.0;
+        let mut premium = Compensated::new();
+        let mut below = Compensated::new();
         for (k, &pk) in self.pmf.iter().enumerate() {
             let x = k as f64 * self.step;
             if x > retention {
-                premium += (x - retention) * pk;
+                premium.add((x - retention) * pk);
             } else {
-                below += pk;
+                below.add(pk);
             }
         }
         // Probability of exceeding the retention, including the missing mass.
-        let alpha = below.clamp(0.0, 1.0);
+        let alpha = below.value().clamp(0.0, 1.0);
         self.check_tail_coverage(alpha, max_missing_tail_fraction, true)?;
-        premium += self.missing_mass().max(0.0) * (top - retention).max(0.0);
-        Ok(premium)
+        premium.add(self.missing_mass().max(0.0) * (top - retention).max(0.0));
+        finite(premium.value())
     }
+}
+
+fn validate_lattice_inputs(
+    step: f64,
+    pmf: &[f64],
+    cdf: Option<&[f64]>,
+    total_mass: f64,
+    aliasing_error_estimate: f64,
+) -> Result<(), CoreError> {
+    if !step.is_finite() || !total_mass.is_finite() || !aliasing_error_estimate.is_finite() {
+        return Err(CoreError::NotFinite);
+    }
+    if !(step > 0.0) {
+        return Err(CoreError::NonPositive("lattice step"));
+    }
+    if total_mass < 0.0 || aliasing_error_estimate < 0.0 {
+        return Err(CoreError::Negative);
+    }
+    if pmf.is_empty() {
+        return Err(CoreError::ShapeMismatch);
+    }
+    validate_nonnegative_finite_slice(pmf)?;
+    if let Some(cdf_slice) = cdf {
+        if cdf_slice.len() != pmf.len() {
+            return Err(CoreError::ShapeMismatch);
+        }
+        validate_nonnegative_finite_slice(cdf_slice)?;
+    }
+    Ok(())
 }
 
 /// Evaluate discrete Value at Risk on an arbitrary `(step, pmf, cdf)` lattice.
@@ -561,6 +597,7 @@ pub fn lattice_var_with_tolerance(
     alpha: f64,
     max_missing_tail_fraction: f64,
 ) -> Result<f64, CoreError> {
+    validate_lattice_inputs(step, pmf, Some(cdf), total_mass, aliasing_error_estimate)?;
     let view = AggregateLossDistribution {
         step,
         pmf: pmf.to_vec(),
@@ -590,6 +627,7 @@ pub fn lattice_tvar_with_tolerance(
     alpha: f64,
     max_missing_tail_fraction: f64,
 ) -> Result<f64, CoreError> {
+    validate_lattice_inputs(step, pmf, Some(cdf), total_mass, aliasing_error_estimate)?;
     let view = AggregateLossDistribution {
         step,
         pmf: pmf.to_vec(),
@@ -617,6 +655,7 @@ pub fn lattice_stop_loss_with_tolerance(
     retention: f64,
     max_missing_tail_fraction: f64,
 ) -> Result<f64, CoreError> {
+    validate_lattice_inputs(step, pmf, None, total_mass, aliasing_error_estimate)?;
     let view = AggregateLossDistribution {
         step,
         pmf: pmf.to_vec(),

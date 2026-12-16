@@ -188,7 +188,8 @@ where
         ));
     }
 
-    let mut x = a + CGOLD * (b - a);
+    let init_half = 0.5 * b - 0.5 * a;
+    let mut x = a + (2.0 * CGOLD) * init_half;
     let mut w = x;
     let mut v = x;
     let mut fx = f(x);
@@ -202,10 +203,10 @@ where
 
     for iter in 1..=max_iter {
         let xm = f64::midpoint(a, b);
-        let span = (b - a).abs();
-        let tol1 = tol * x.abs() + (1e-3 * tol * span).max(f64::MIN_POSITIVE);
+        let half_span = (0.5 * b - 0.5 * a).abs();
+        let tol1 = tol * x.abs() + (2e-3 * tol * half_span).max(f64::MIN_POSITIVE);
         let tol2 = 2.0 * tol1;
-        if (x - xm).abs() <= (tol2 - 0.5 * (b - a)) {
+        if (x - xm).abs() <= (tol2 - half_span) {
             return Ok(OptimizationResult {
                 x,
                 value: fx,
@@ -351,16 +352,16 @@ where
         let f_best = vals[best];
         let f_worst = vals[worst];
         if f_best.is_finite() && f_worst.is_finite() && (f_worst - f_best).abs() <= tol {
-            let max_span = (1..=d)
+            let max_rel_span = (1..=d)
                 .map(|k| {
                     simplex[order[k]]
                         .iter()
                         .zip(&simplex[best])
-                        .map(|(a, b)| (a - b).abs())
+                        .map(|(&a, &b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
                         .fold(0.0_f64, f64::max)
                 })
                 .fold(0.0_f64, f64::max);
-            if max_span <= tol.sqrt().max(tol) {
+            if max_rel_span <= tol.sqrt().max(tol) {
                 return Ok(OptimizationResult {
                     x: simplex[best].clone(),
                     value: f_best,

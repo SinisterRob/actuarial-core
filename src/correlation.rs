@@ -26,6 +26,7 @@ use std::f64::consts::PI;
 
 use crate::error::CoreError;
 use crate::linalg::{cholesky_lower, jacobi_eigen_symmetric};
+use crate::numerics::{Centered, Compensated, scaled_mean};
 use crate::rng::DeterministicRng;
 
 /// Semantic interpretation of a supplied target correlation matrix.
@@ -62,8 +63,20 @@ pub use crate::special::{pearson_correlation, spearman_correlation};
 pub fn correlation_matrix(columns: &[Vec<f64>], spearman: bool) -> Vec<f64> {
     let k = columns.len();
     let mut out = vec![0.0; k * k];
+    let mut valid = vec![true; k];
     let ranked: Vec<Vec<f64>> = if spearman {
-        columns.iter().map(|c| average_ranks(c)).collect()
+        columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if c.len() < 2 || c.iter().any(|v| v.is_nan()) {
+                    valid[i] = false;
+                    Vec::new()
+                } else {
+                    average_ranks(c)
+                }
+            })
+            .collect()
     } else {
         Vec::new()
     };
@@ -75,43 +88,55 @@ pub fn correlation_matrix(columns: &[Vec<f64>], spearman: bool) -> Vec<f64> {
         }
     };
 
-    // Precompute column means and inverse norms once so each pair is a single dot product.
-    let mut means = vec![0.0; k];
-    let mut inv_norms = vec![0.0; k];
+    // Precompute centered, scale-normalized unit vectors and their norms once so every
+    // pair is a compensated dot product that matches `scaled_pearson` even under large
+    // offsets, signed cancellation, or extreme scales.
+    let mut unit_cols: Vec<Vec<f64>> = vec![Vec::new(); k];
+    let mut inv_norms = vec![f64::NAN; k];
     for i in 0..k {
+        if !valid[i] {
+            continue;
+        }
         let col = slice_at(i);
-        let nf = col.len() as f64;
-        let m = col.iter().sum::<f64>() / nf;
-        means[i] = m;
-        let ss: f64 = col.iter().map(|&v| (v - m) * (v - m)).sum();
-        inv_norms[i] = if ss.is_normal() && col.iter().any(|&value| value != col[0]) {
-            1.0 / ss.sqrt()
-        } else {
-            f64::NAN
+        if col.len() < 2 {
+            continue;
+        }
+        let Ok(m) = scaled_mean(col) else {
+            continue;
         };
+        let center = Centered::new(col, m);
+        if center.scale == 0.0 || !center.scale.is_finite() {
+            continue;
+        }
+        let mut norm_sq = Compensated::new();
+        let mut u = Vec::with_capacity(col.len());
+        for &v in col {
+            let d = center.unit(v);
+            norm_sq.add(d * d);
+            u.push(d);
+        }
+        let n2 = norm_sq.value();
+        if n2 > 0.0 && n2.is_finite() {
+            unit_cols[i] = u;
+            inv_norms[i] = 1.0 / n2.sqrt();
+        }
     }
 
     for i in 0..k {
         out[i * k + i] = 1.0;
-        let ci = slice_at(i);
-        let mi = means[i];
         let ni = inv_norms[i];
+        let ui = &unit_cols[i];
         for j in (i + 1)..k {
-            let cj = slice_at(j);
-            let mj = means[j];
             let nj = inv_norms[j];
-            let r = if ni.is_finite() && nj.is_finite() {
-                let mut sxy = 0.0;
-                for (&a, &b) in ci.iter().zip(cj.iter()) {
-                    sxy += (a - mi) * (b - mj);
+            let uj = &unit_cols[j];
+            let r = if ni.is_finite() && nj.is_finite() && ui.len() == uj.len() {
+                let mut dot = Compensated::new();
+                for (&a, &b) in ui.iter().zip(uj.iter()) {
+                    dot.add(a * b);
                 }
-                if sxy.is_finite() {
-                    (sxy * ni * nj).clamp(-1.0, 1.0)
-                } else {
-                    scaled_pearson(ci, cj)
-                }
+                (dot.value() * ni * nj).clamp(-1.0, 1.0)
             } else {
-                scaled_pearson(ci, cj)
+                f64::NAN
             };
             out[i * k + j] = r;
             out[j * k + i] = r;
@@ -283,15 +308,38 @@ pub enum CorrelationRepair {
 }
 
 fn frobenius_diff(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
+    let scale = a
+        .iter()
         .zip(b.iter())
-        .map(|(&x, &y)| (x - y) * (x - y))
-        .sum::<f64>()
-        .sqrt()
+        .map(|(&x, &y)| (0.5 * x - 0.5 * y).abs())
+        .fold(0.0_f64, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+    let sum_sq: f64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| {
+            let d = (0.5 * x - 0.5 * y) / scale;
+            d * d
+        })
+        .sum();
+    2.0 * scale * sum_sq.sqrt()
 }
 
 fn frobenius_norm(a: &[f64]) -> f64 {
-    a.iter().map(|&x| x * x).sum::<f64>().sqrt()
+    let scale = a.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+    let sum_sq: f64 = a
+        .iter()
+        .map(|&x| {
+            let s = x / scale;
+            s * s
+        })
+        .sum();
+    scale * sum_sq.sqrt()
 }
 
 /// Project symmetric `r` onto `{X : λ_min(X) >= floor}` by eigenvalue clipping.

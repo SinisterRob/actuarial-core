@@ -222,6 +222,9 @@ pub fn solve_general(a: &[f64], dim: usize, b: &[f64]) -> Result<Vec<f64>, CoreE
         let pivot = mat[col * dim + col];
         for row in (col + 1)..dim {
             let factor = mat[row * dim + col] / pivot;
+            if !factor.is_finite() {
+                return Err(CoreError::NotFinite);
+            }
             mat[row * dim + col] = 0.0;
             for k in (col + 1)..dim {
                 mat[row * dim + k] -= factor * mat[col * dim + k];

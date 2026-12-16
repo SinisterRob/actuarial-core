@@ -296,7 +296,7 @@ fn myers_read_allocation_with_total(
 ) -> Result<MyersReadAllocationResult, CoreError> {
     let nf = n as f64;
 
-    let portfolio_liability: f64 = total.iter().sum::<f64>() / nf;
+    let portfolio_liability = mean(total)?;
     if !(portfolio_liability > 0.0) {
         return Err(CoreError::InvalidParameter(
             "Myers & Read allocation requires strictly positive expected portfolio liability",
@@ -304,17 +304,13 @@ fn myers_read_allocation_with_total(
     }
     let line_liabilities: Vec<f64> = lines
         .iter()
-        .map(|col| col.iter().sum::<f64>() / nf)
-        .collect();
+        .map(|col| mean(col))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut tail_indices = Vec::new();
-    let mut default_put_sum = 0.0;
-    let mut tail_total_sum = 0.0;
     for (k, &sk) in total.iter().enumerate() {
         if sk > total_assets {
             tail_indices.push(k);
-            default_put_sum += sk - total_assets;
-            tail_total_sum += sk;
         }
     }
     if tail_indices.is_empty() {
@@ -325,11 +321,17 @@ fn myers_read_allocation_with_total(
 
     let n_tail = tail_indices.len() as f64;
     let default_probability = n_tail / nf;
-    let default_put_value = default_put_sum / nf;
-    let default_value_ratio = default_put_value / portfolio_liability;
-    let portfolio_surplus = total_assets - portfolio_liability;
-    let portfolio_surplus_ratio = portfolio_surplus / portfolio_liability;
-    let cond_tail_total = tail_total_sum / n_tail;
+    let cond_tail_total = checked_weighted_mean(tail_indices.iter().map(|&idx| (total[idx], 1.0)))?;
+    let tail_excess_mean = checked_weighted_mean(
+        tail_indices
+            .iter()
+            .map(|&idx| (total[idx] - total_assets, 1.0)),
+    )
+    .unwrap_or(cond_tail_total - total_assets);
+    let default_put_value = finite(default_probability * tail_excess_mean)?;
+    let default_value_ratio = finite(default_put_value / portfolio_liability)?;
+    let portfolio_surplus = finite(total_assets - portfolio_liability)?;
+    let portfolio_surplus_ratio = finite(portfolio_surplus / portfolio_liability)?;
 
     let mut conditional_tail_losses = Vec::with_capacity(d);
     let mut allocated_surplus = Vec::with_capacity(d);
@@ -337,22 +339,19 @@ fn myers_read_allocation_with_total(
     let mut surplus_ratios = Vec::with_capacity(d);
 
     for (i, &col) in lines.iter().enumerate() {
-        let mut line_tail_sum = 0.0;
-        for &idx in &tail_indices {
-            line_tail_sum += col[idx];
-        }
-        let e_xi_tail = line_tail_sum / n_tail;
+        let e_xi_tail = checked_weighted_mean(tail_indices.iter().map(|&idx| (col[idx], 1.0)))?;
         let li = line_liabilities[i];
         let li_share = li / portfolio_liability;
 
         // Myers & Read (2001) Eq. (11):
         // Q_i = L_i * (Q / L) + (E[X_i | S > A] - (L_i / L) * E[S | S > A]).
-        let qi = li * portfolio_surplus_ratio + (e_xi_tail - li_share * cond_tail_total);
-        let ai = li + qi;
+        let qi = finite(li * portfolio_surplus_ratio + (e_xi_tail - li_share * cond_tail_total))?;
+        let ai = finite(li + qi)?;
+        let sr = finite(if li.abs() > 0.0 { qi / li } else { 0.0 })?;
         conditional_tail_losses.push(e_xi_tail);
         allocated_surplus.push(qi);
         allocated_assets.push(ai);
-        surplus_ratios.push(if li.abs() > 0.0 { qi / li } else { 0.0 });
+        surplus_ratios.push(sr);
     }
 
     Ok(MyersReadAllocationResult {
@@ -388,34 +387,38 @@ pub fn myers_read_from_default_ratio(
     }
     let (d, n, total) = validate_and_sum_lines(lines)?;
     let nf = n as f64;
-    let l = total.iter().sum::<f64>() / nf;
+    let l = mean(&total)?;
     if !(l > 0.0) {
         return Err(CoreError::InvalidParameter(
             "Myers & Read allocation requires positive expected liability",
         ));
     }
-    let target_sum_excess = target_default_ratio * l * nf;
     let mut sorted_total = total.clone();
     sorted_total.sort_unstable_by(f64::total_cmp);
     let s_max = sorted_total[n - 1];
+    let scale = sorted_total[0]
+        .abs()
+        .max(s_max.abs())
+        .max(f64::MIN_POSITIVE);
+    let target_sum_excess = target_default_ratio * (l / scale) * nf;
 
     // Exact closed-form solver for piecewise-linear G(A) = sum_k max(s_k - A, 0) = target_sum_excess.
-    // Scan from the largest outcome downward to bracket the active tail interval.
-    let mut tail_sum = 0.0_f64;
+    // Scan from the largest outcome downward in scaled compensated coordinates to avoid overflow.
+    let mut tail_sum = Compensated::new();
     let mut assets = None;
     for (tail_count, m) in (0..n).rev().enumerate() {
-        let sm = sorted_total[m];
-        let g_at_sm = tail_sum - (tail_count as f64) * sm;
+        let um = sorted_total[m] / scale;
+        let g_at_sm = tail_sum.value() - (tail_count as f64) * um;
         if g_at_sm >= target_sum_excess && tail_count > 0 {
-            assets = Some((tail_sum - target_sum_excess) / tail_count as f64);
+            assets = Some(((tail_sum.value() - target_sum_excess) / tail_count as f64) * scale);
             break;
         }
-        tail_sum += sm;
+        tail_sum.add(um);
     }
-    let assets = assets.unwrap_or((tail_sum - target_sum_excess) / nf);
-    // Guarantee strictly below s_max so at least one scenario has S > A.
+    let assets = finite(assets.unwrap_or(((tail_sum.value() - target_sum_excess) / nf) * scale))?;
+    // Guarantee strictly below s_max so at least one scenario has S > A without sign flip.
     let safe_assets = if assets >= s_max {
-        s_max - s_max.abs().max(1.0) * 1e-12
+        s_max.next_down()
     } else {
         assets
     };

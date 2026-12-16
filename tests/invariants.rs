@@ -2,12 +2,13 @@
 use actuarial_core::{
     CoreError,
     aggregate_loss::FrequencyDistribution as F,
-    capital_allocation::euler_sd_allocation,
+    capital_allocation::{euler_sd_allocation, myers_read_allocation},
     copulas::*,
     correlation::rank_match_reorder,
-    distortions::{Distortion, esscher_weights},
+    distortions::{Distortion, esscher_weights, spectral_risk_measure},
+    distribution::crps_empirical,
     fitting::{SeverityFamily, SeverityObservation as Obs, fit_severity_mle},
-    frequency::{frequency_cdf, frequency_pmf},
+    frequency::{ZeroModifiedFrequency, frequency_cdf, frequency_pmf},
     layers::LayerSpec,
     linalg::{cholesky_lower, cholesky_solve},
     optimize::brent_root,
@@ -250,4 +251,45 @@ fn exponential_fit_survives_large_exposures_and_deep_truncation() {
     let truncated = fit_at(2000.);
     close(ground.gof.ks_statistic, truncated.gof.ks_statistic, 1e-14);
     close(ground.gof.ad_statistic, truncated.gof.ad_statistic, 1e-14);
+}
+
+#[test]
+fn sprint1_scale_invariance_and_conservation_invariants() {
+    // Myers-Read full allocation conservation across 200+ orders of magnitude.
+    for scale in [1e-100, 1.0, 1e100, 1e307] {
+        let a = [1.0, 2.0, 3.0, 6.0].map(|x| x * scale);
+        let b = [1.0, 1.0, 2.0, 4.0].map(|x| x * scale);
+        let assets = 7.0 * scale;
+        let mr = myers_read_allocation(&[&a, &b], assets).unwrap();
+        let sum_assets: f64 = mr.allocated_assets.iter().sum();
+        let sum_surplus: f64 = mr.allocated_surplus.iter().sum();
+        close(sum_assets / scale, 7.0, 1e-13);
+        close(sum_surplus / scale, mr.portfolio_surplus / scale, 1e-13);
+    }
+
+    // CRPS homogeneity: CRPS(c * X, c * y) == c * CRPS(X, y) for positive c.
+    let base_draws = [-2.0, 0.5, 1.5, 4.0];
+    let base_crps = crps_empirical(&base_draws, 1.0).unwrap();
+    for scale in [1e-200, 1e-50, 1e50, 1e200] {
+        let scaled = base_draws.map(|x| x * scale);
+        let c = crps_empirical(&scaled, scale).unwrap();
+        close(c / scale, base_crps, 1e-13);
+    }
+
+    // DualMoment concavity and small-tail slope g'(0+) = beta.
+    for beta in [1.0, 2.0, 5.0] {
+        let d = Distortion::DualMoment { beta };
+        let s = 1e-25;
+        close(d.eval(s) / s, beta, 1e-13);
+        // Spectral risk measure is translation-invariant and scale-homogeneous.
+        let xs = [1.0, 3.0, 7.0, 15.0];
+        let r1 = spectral_risk_measure(&xs, &d).unwrap();
+        let r_shift = spectral_risk_measure(&xs.map(|x| x + 1e12), &d).unwrap();
+        close(r_shift - 1e12, r1, 1e-3);
+    }
+
+    // ZeroTruncatedPoisson variance matches empirical second central moment limit.
+    let ztp = ZeroModifiedFrequency::ZeroTruncatedPoisson { lambda: 1e-12 };
+    let v = ztp.variance().unwrap();
+    close(v / 1e-12, 0.5, 1e-11);
 }

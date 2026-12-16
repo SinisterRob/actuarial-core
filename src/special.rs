@@ -168,7 +168,7 @@ pub fn ln_gamma_ratio(a: f64, b: f64) -> f64 {
 /// accurate for very large shape parameters.
 /// Regularized incomplete beta function `I_x(a, b)` for `x in [0, 1]`, `a > 0`, `b > 0`.
 pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
-    if x.is_nan() || a.is_nan() || b.is_nan() || a <= 0.0 || b <= 0.0 {
+    if x.is_nan() || !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
         return f64::NAN;
     }
     if x <= 0.0 {
@@ -373,64 +373,9 @@ pub fn inv_normal_cdf(p: f64) -> f64 {
 }
 
 /// Regularized upper incomplete gamma `Q(a, x) = Γ(a, x) / Γ(a)` for
-/// `a > 0`, `x >= 0` (series for `x < a + 1`, Lentz continued fraction
-/// otherwise; Numerical Recipes §6.2). Returns `NaN` on invalid input.
+/// `a > 0`, `x >= 0`. Delegates to [`gamma_q`]. Returns `NaN` on invalid input.
 pub fn regularized_upper_gamma(a: f64, x: f64) -> f64 {
-    const MAX_ITER: usize = 500;
-    const EPS: f64 = 1e-15;
-    const TINY: f64 = 1e-300;
-    if !(a > 0.0) || !(x >= 0.0) || !a.is_finite() {
-        return f64::NAN;
-    }
-    if x == 0.0 {
-        return 1.0;
-    }
-    if x.is_infinite() {
-        return 0.0;
-    }
-    let log_prefactor = -x + a * x.ln() - ln_gamma(a);
-    if x < a + 1.0 {
-        let mut ap = a;
-        let mut del = 1.0 / a;
-        let mut sum = del;
-        for _ in 0..MAX_ITER {
-            ap += 1.0;
-            del *= x / ap;
-            sum += del;
-            if del.abs() < sum.abs() * EPS {
-                break;
-            }
-        }
-        (1.0 - (log_prefactor + sum.ln()).exp()).clamp(0.0, 1.0)
-    } else {
-        let mut b = x + 1.0 - a;
-        let mut c = 1.0 / TINY;
-        let mut d = 1.0 / b;
-        let mut h = d;
-        for i in 1..=MAX_ITER {
-            let an = -(i as f64) * (i as f64 - a);
-            b += 2.0;
-            d = an * d + b;
-            if d.abs() < TINY {
-                d = TINY;
-            }
-            c = b + an / c;
-            if c.abs() < TINY {
-                c = TINY;
-            }
-            d = 1.0 / d;
-            let del = d * c;
-            h *= del;
-            if (del - 1.0).abs() < EPS {
-                break;
-            }
-        }
-        if h > 0.0 {
-            (log_prefactor + h.ln()).exp().clamp(0.0, 1.0)
-        } else {
-            (log_prefactor.exp() * h).clamp(0.0, 1.0)
-        }
-    }
+    gamma_q(a, x)
 }
 
 /// Upper-tail chi-square probability `P(χ²_k > x)`.
@@ -596,7 +541,7 @@ pub fn log_normal_survival(z: f64) -> f64 {
 
 /// Regularized upper incomplete gamma `Q(a, x) = 1 - P(a, x)` for `a > 0, x >= 0`.
 pub fn gamma_q(a: f64, x: f64) -> f64 {
-    if a.is_nan() || x.is_nan() || a <= 0.0 || x < 0.0 {
+    if !a.is_finite() || x.is_nan() || a <= 0.0 || x < 0.0 {
         return f64::NAN;
     }
     if x == 0.0 {
@@ -620,7 +565,7 @@ pub fn gamma_q(a: f64, x: f64) -> f64 {
 /// Log regularized upper incomplete gamma `ln Q(a, x)` for `a > 0, x >= 0`
 /// without right-tail underflow for large `x`.
 pub fn log_gamma_q(a: f64, x: f64) -> f64 {
-    if a.is_nan() || x.is_nan() || a <= 0.0 || x < 0.0 {
+    if !a.is_finite() || x.is_nan() || a <= 0.0 || x < 0.0 {
         return f64::NAN;
     }
     if x == 0.0 {
@@ -746,10 +691,10 @@ pub fn digamma(mut x: f64) -> f64 {
 
 /// Regularized lower incomplete gamma `P(a, x) = γ(a, x) / Γ(a)` for `a > 0, x >= 0`.
 pub fn gamma_p(a: f64, x: f64) -> f64 {
-    if a.is_nan() || x.is_nan() || a <= 0.0 {
+    if !a.is_finite() || x.is_nan() || a <= 0.0 || x < 0.0 {
         return f64::NAN;
     }
-    if x <= 0.0 {
+    if x == 0.0 {
         return 0.0;
     }
     if a == 1.0 {

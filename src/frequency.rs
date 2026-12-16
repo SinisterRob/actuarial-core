@@ -294,11 +294,45 @@ impl ZeroModifiedFrequency {
         self.validate()?;
         let (base, p0_mod) = self.base_and_p0();
         let one_minus_base_p0 = Self::one_minus_base_p0(base)?;
-        let scale = (1.0 - p0_mod) / one_minus_base_p0;
-        let base_mean = base.mean();
-        let base_e_n2 = base.variance() + base_mean * base_mean;
-        let m = (1.0 - p0_mod) * (base_mean / one_minus_base_p0);
-        let var = scale * base_e_n2 - m * m;
+        let c = (1.0 - p0_mod) / one_minus_base_p0;
+        let var = if let FrequencyDistribution::Poisson { lambda } = base {
+            // Var(N) = c * lambda * (1 + lambda * (1 - c)), where
+            // 1 - c = (p0_mod - e^{-lambda}) / (1 - e^{-lambda}).
+            if p0_mod == 0.0 {
+                if lambda >= 710.0 {
+                    lambda
+                } else if lambda < 0.25 {
+                    // Exact Bernoulli-number expansion of 1 - lambda / (exp(lambda) - 1)
+                    // avoids catastrophic cancellation as lambda -> 0 (truncation < 4e-17).
+                    let l2 = lambda * lambda;
+                    let factor = lambda
+                        * (0.5
+                            - lambda
+                                * (1.0 / 12.0
+                                    - l2 * (1.0 / 720.0
+                                        - l2 * (1.0 / 30_240.0
+                                            - l2 * (1.0 / 1_209_600.0 - l2 / 47_900_160.0)))));
+                    (c * lambda) * factor
+                } else {
+                    let exp_neg = (-lambda).exp();
+                    (c * lambda) * (1.0 - (lambda * exp_neg) / one_minus_base_p0)
+                }
+            } else {
+                let exp_neg = (-lambda).exp();
+                let one_minus_c = (p0_mod - exp_neg) / one_minus_base_p0;
+                c * lambda * (1.0 + lambda * one_minus_c)
+            }
+        } else {
+            let base_mean = base.mean();
+            let base_var = base.variance();
+            let p0_base = base.pgf_real(0.0);
+            let one_minus_c = (p0_mod - p0_base) / one_minus_base_p0;
+            if one_minus_c == 0.0 {
+                c * base_var
+            } else {
+                c * base_var + c * one_minus_c * (base_mean * base_mean)
+            }
+        };
         if !var.is_finite() {
             return Err(CoreError::NotFinite);
         }

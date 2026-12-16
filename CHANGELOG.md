@@ -5,6 +5,26 @@ All notable changes to `actuarial-core` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-16
+
+### Fixed
+
+- **`capital_allocation`**: use compensated, overflow-safe means and conditional tail expectations in `myers_read_allocation` and `myers_read_from_default_ratio`, validate output finiteness, scale the piecewise-linear default-ratio scan, and use `s_max.next_down()` so tiny positive scales never turn negative.
+- **`special`**: delegate `regularized_upper_gamma` to `gamma_q` (fixing large-`df` truncation in `chi_square_survival` and small-shape cancellation), reject `x < 0` in `gamma_p`, and enforce finite positive shape parameters in `gamma_p`, `gamma_q`, `log_gamma_q`, and `regularized_incomplete_beta`.
+- **`aggregate_loss`**: validate `step`, `pmf`, `cdf`, `total_mass`, and `aliasing_error_estimate` in `lattice_*` helpers and `check_tail_coverage` so `NaN` values cannot bypass tail-coverage guards; compensate `tvar_with_tolerance` and `stop_loss_premium_with_tolerance`.
+- **`distribution`**: scale-normalize and compensate `crps_empirical` (preventing `inf - inf` from clamping to `0.0` on extreme spreads) and reject non-finite `interval_score` outputs.
+- **`quadrature`**: remove the `mid.abs().max(1.0)` floor in `integrate_panels` for scale-invariant bisection on tiny intervals, validate `abs_tol` and breakpoints, avoid `b - a` overflow in `gk15_panel`, and verify finite compensated totals.
+- **`distortions`**: evaluate `Distortion::DualMoment` via `-(beta * (-s).ln_1p()).exp_m1()` to preserve tiny tail probabilities, and compute `spectral_risk_measure` via `checked_weighted_mean`.
+- **`severity`**: avoid `cv * cv` overflow in `lognormal_from_mean_cv` and `inf * 0.0` `NaN` in `Gamma::limited_expected_value`.
+- **`frequency`**: eliminate cancellation and `mu^2` overflow in `ZeroModifiedFrequency::variance` using `c * var_base + c * (1 - c) * mu^2` and a 6-term Bernoulli expansion for `ZTP` at `lambda < 0.25`.
+- **`correlation`**: use centered, scale-normalized compensated dot products in `correlation_matrix` (matching `scaled_pearson`), propagate `NaN` in Spearman mode, and scale Frobenius norms in `nearest_correlation_matrix` to prevent overflow.
+- **`optimize` & `linalg`**: avoid `b - a` overflow in `brent_minimize`, use scale-relative simplex convergence in `nelder_mead`, and reject non-finite elimination multipliers in `solve_general`.
+
+### Verification
+
+- Added `tests/core_audit.rs` (16 adversarial regressions), extended `tests/invariants.rs`, and expanded the 256-bit MPFR differential suite in `verification/` to 514 checks.
+- Refreshed dev-dependency `serde_json` in `Cargo.lock` to resolve RUSTSEC-2026-0649/0650/0659.
+
 ## [0.2.3] - 2026-12-15
 
 ### Performance

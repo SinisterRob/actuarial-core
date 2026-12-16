@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::numerics::checked_weighted_mean;
 use crate::special::{inv_normal_cdf, log_student_t_pdf, normal_cdf, student_t_cdf};
 use crate::validate::validate_finite_slice;
 
@@ -131,7 +132,7 @@ impl Distortion {
             Self::ProportionalHazard { alpha } => s.powf(alpha),
             Self::Wang { lambda } => normal_cdf(inv_normal_cdf(s) + lambda),
             Self::WangT { lambda, df } => student_t_cdf(inv_normal_cdf(s) + lambda, df),
-            Self::DualMoment { beta } => 1.0 - (1.0 - s).powf(beta),
+            Self::DualMoment { beta } => -(beta * (-s).ln_1p()).exp_m1(),
             Self::Tvar { p } => (s / (1.0 - p)).min(1.0),
         }
     }
@@ -200,18 +201,15 @@ pub fn spectral_risk_measure(samples: &[f64], distortion: &Distortion) -> Result
     sorted.sort_unstable_by(f64::total_cmp);
     let n = sorted.len();
     let nf = n as f64;
-    let mut acc = 0.0;
     let mut prev_g = distortion.eval(1.0);
+    let mut pairs = Vec::with_capacity(n);
     for (i, &x) in sorted.iter().enumerate() {
         let next_s = (n - 1 - i) as f64 / nf;
         let next_g = distortion.eval(next_s);
-        acc += (prev_g - next_g) * x;
+        pairs.push((x, (prev_g - next_g).max(0.0)));
         prev_g = next_g;
     }
-    if !acc.is_finite() {
-        return Err(CoreError::NotFinite);
-    }
-    Ok(acc)
+    checked_weighted_mean(pairs.into_iter())
 }
 
 /// Esscher exponential tilting weights `q_i = p_i exp(θ x_i) / sum_j p_j exp(θ x_j)`

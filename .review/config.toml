@@ -1,0 +1,8 @@
+# rk-audit uses Git-tracked paths. A single * also matches nested directories.
+ledger = ".review/ledger.tsv"
+timezone = "America/Chicago"
+include = [
+    "src/*", "tests/*", "benches/*.rs",
+    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/*",
+]
+exclude = ["*/__pycache__/*", "*.pyc", "*/target/*", "verification/*"]

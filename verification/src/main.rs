@@ -1,13 +1,15 @@
 //! Deterministic differential checks. Only the final reference is rounded to f64.
 use actuarial_core::{
     aggregate_loss::FrequencyDistribution as F,
-    distribution::{mean, std_dev},
-    frequency::{frequency_cdf, frequency_pmf},
-    linalg::cholesky_solve,
+    capital_allocation::myers_read_allocation,
+    distortions::Distortion,
+    distribution::{crps_empirical, mean, std_dev},
+    frequency::{ZeroModifiedFrequency, frequency_cdf, frequency_pmf},
+    linalg::{cholesky_solve, jacobi_eigen_symmetric, solve_general},
     severity::SeverityDistribution as S,
     special::{gamma_p, normal_cdf},
 };
-use rug::Float;
+use rug::{Float, ops::Pow};
 use serde_json::json;
 
 fn mp(x: f64) -> Float {
@@ -170,6 +172,108 @@ fn main() {
                 8,
             );
         }
+    }
+    // Sprint 1 MPFR differential extensions: DualMoment, ZTP variance, CRPS, Myers-Read,
+    // lognormal_from_mean_cv, and tiny-interval quadrature.
+    for i in [0, 1, 5, 10, 20, 30, 50, 60, 100] {
+        let s = 2f64.powi(-i);
+        for beta in [2.0_f64, 3.5_f64] {
+            let d = Distortion::DualMoment { beta };
+            let expected = mp(1.0) - (mp(1.0) - s).pow(mp(beta));
+            check("dual_moment", format!("{beta}/{i}"), d.eval(s), expected, 8);
+        }
+    }
+    for exp in [-60, -40, -20, -10, -5, 0, 2, 5, 10, 500] {
+        let lam = 2f64.powi(exp);
+        let ztp = ZeroModifiedFrequency::ZeroTruncatedPoisson { lambda: lam };
+        let l = mp(lam);
+        let expected = if exp >= 10 {
+            l.clone()
+        } else {
+            let om = -(-l.clone()).exp_m1();
+            let c = Float::with_val(256, mp(1.0) / &om);
+            let mu = Float::with_val(256, &c * &l);
+            let e_n2 = Float::with_val(256, &c * (&l + l.clone().square()));
+            e_n2 - mu.square()
+        };
+        check("ztp_variance", exp.to_string(), ztp.variance().unwrap(), expected, 16);
+    }
+    for exp in [-450, 0, 450] {
+        let scale = 2f64.powi(exp);
+        let draws = [-1.0, 0.25, 0.5, 2.0].map(|x| x * scale);
+        let obs = 0.5 * scale;
+        let n = 4.0_f64;
+        let mut t1 = mp(0.0);
+        for &x in &draws {
+            t1 += (mp(x) - obs).abs();
+        }
+        t1 /= n;
+        let mut pair = mp(0.0);
+        for &a in &draws {
+            for &b in &draws {
+                pair += (mp(a) - b).abs();
+            }
+        }
+        let expected = t1 - pair / (2.0 * n * n);
+        check(
+            "crps",
+            exp.to_string(),
+            crps_empirical(&draws, obs).unwrap(),
+            expected,
+            8,
+        );
+
+        let l1 = [1.0, 2.0, 3.0, 6.0].map(|x| x * scale);
+        let l2 = [1.0, 1.0, 2.0, 4.0].map(|x| x * scale);
+        let assets = 7.0 * scale;
+        let mr = myers_read_allocation(&[&l1, &l2], assets).unwrap();
+        let l_tot = (mp(2.0) + 3.0 + 5.0 + 10.0) * scale / 4.0;
+        let q_tot = mp(assets) - &l_tot;
+        let l1_mean = (mp(1.0) + 2.0 + 3.0 + 6.0) * scale / 4.0;
+        let q_ratio = Float::with_val(256, &q_tot / &l_tot);
+        let l1_share = Float::with_val(256, &l1_mean / &l_tot);
+        let q1 = Float::with_val(256, &l1_mean * &q_ratio)
+            + (mp(6.0) * scale - Float::with_val(256, &l1_share * (mp(10.0) * scale)));
+        check("myers_read_liability", exp.to_string(), mr.portfolio_liability, l_tot, 8);
+        check("myers_read_surplus_0", exp.to_string(), mr.allocated_surplus[0], q1, 8);
+    }
+    for cv in [1e-6, 0.5, 10.0, 1e100, 1e200] {
+        let dist = S::lognormal_from_mean_cv(1000.0, cv).unwrap();
+        if let S::Lognormal { mu, sigma } = dist {
+            let ln1p = (mp(cv).square()).ln_1p();
+            let ref_sigma = ln1p.clone().sqrt();
+            let ref_mu = mp(1000.0).ln() - ln1p / 2.0;
+            check("lognormal_sigma", format!("{cv:e}"), sigma, ref_sigma, 8);
+            check("lognormal_mu", format!("{cv:e}"), mu, ref_mu, 8);
+        }
+    }
+    for exp in [-60, -40, -20] {
+        let h = 2f64.powi(exp);
+        let val = actuarial_core::quadrature::integrate_finite(|x| (-x / h).exp(), 0.0, h, &[], 0.0)
+            .unwrap();
+        let expected = -mp(h) * mp(-1.0).exp_m1();
+        check("quadrature_tiny", exp.to_string(), val, expected, 16);
+    }
+    // Sprint 2 MPFR checks: solve_general and 2x2 symmetric eigenvalues across scales.
+    for exp in [-450, 0, 450] {
+        let scale = 2f64.powi(exp);
+        let a = [1.0, 2.0, 3.0, 4.0].map(|v| v * scale);
+        let b = [5.0, 11.0].map(|v| v * scale);
+        let sol = solve_general(&a, 2, &b).unwrap();
+        let det = mp(a[0]) * a[3] - mp(a[1]) * a[2];
+        let x0 = (mp(b[0]) * a[3] - mp(b[1]) * a[1]) / &det;
+        let x1 = (mp(b[1]) * a[0] - mp(b[0]) * a[2]) / &det;
+        check("solve_general_0", exp.to_string(), sol[0], x0, 8);
+        check("solve_general_1", exp.to_string(), sol[1], x1, 8);
+
+        let sym = [4.0, 1.0, 1.0, 2.0].map(|v| v * scale);
+        let (mut eig, _) = jacobi_eigen_symmetric(&sym, 2).unwrap();
+        eig.sort_by(f64::total_cmp);
+        let disc = mp(2.0).sqrt();
+        let lam_lo = (mp(3.0) - &disc) * scale;
+        let lam_hi = (mp(3.0) + &disc) * scale;
+        check("jacobi_eig_lo", exp.to_string(), eig[0], lam_lo, 16);
+        check("jacobi_eig_hi", exp.to_string(), eig[1], lam_hi, 16);
     }
     println!("{}", json!(rows));
     if failures > 0 {

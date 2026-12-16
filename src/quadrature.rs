@@ -11,6 +11,7 @@
 //!    meets `max(abs_tol, rel_tol * |I|)` with `I` the running global estimate.
 
 use crate::error::CoreError;
+use crate::numerics::{compensated_sum, finite};
 
 const GK15_X: [f64; 8] = [
     0.0,
@@ -71,7 +72,10 @@ const NON_FINITE_INTEGRAND: CoreError =
 
 fn gk15_panel<F: Fn(f64) -> f64>(f: &F, a: f64, b: f64) -> Result<Panel, CoreError> {
     let mid = f64::midpoint(a, b);
-    let half = 0.5 * (b - a);
+    let half = 0.5 * b - 0.5 * a;
+    if !mid.is_finite() || !half.is_finite() {
+        return Err(CoreError::NotFinite);
+    }
     let f_mid = f(mid);
     if !f_mid.is_finite() {
         return Err(NON_FINITE_INTEGRAND);
@@ -89,12 +93,9 @@ fn gk15_panel<F: Fn(f64) -> f64>(f: &F, a: f64, b: f64) -> Result<Panel, CoreErr
             g7 += G7_W[i / 2] * f_sum;
         }
     }
-    Ok(Panel {
-        a,
-        b,
-        val: k15 * half,
-        err: ((k15 - g7) * half).abs(),
-    })
+    let val = finite(k15 * half)?;
+    let err = finite(((k15 - g7) * half).abs())?;
+    Ok(Panel { a, b, val, err })
 }
 
 /// Sorted, de-duplicated breakpoints of `[a, b]` (`a < b`, both finite): both endpoints,
@@ -137,6 +138,23 @@ pub fn integrate_panels<F: Fn(f64) -> f64>(
     pts: &[f64],
     abs_tol: f64,
 ) -> Result<f64, CoreError> {
+    if !abs_tol.is_finite() {
+        return Err(CoreError::NotFinite);
+    }
+    if abs_tol < 0.0 {
+        return Err(CoreError::Negative);
+    }
+    if pts.len() < 2 {
+        return Err(CoreError::ShapeMismatch);
+    }
+    if pts.iter().any(|p| !p.is_finite()) {
+        return Err(CoreError::NotFinite);
+    }
+    if !pts.windows(2).all(|w| w[1] >= w[0]) {
+        return Err(CoreError::InvalidParameter(
+            "quadrature breakpoints must be non-decreasing",
+        ));
+    }
     let mut panels = Vec::with_capacity(pts.len().max(2) * 4);
     for w in pts.windows(2) {
         if w[1] > w[0] {
@@ -145,8 +163,8 @@ pub fn integrate_panels<F: Fn(f64) -> f64>(
     }
     let tol = |total: f64, rel: f64| abs_tol.max(rel * total.abs());
     loop {
-        let total: f64 = panels.iter().map(|p| p.val).sum();
-        let err: f64 = panels.iter().map(|p| p.err).sum();
+        let total = finite(compensated_sum(panels.iter().map(|p| p.val)))?;
+        let err = finite(compensated_sum(panels.iter().map(|p| p.err)))?;
         if err <= tol(total, QUAD_REL_TOL) {
             return Ok(total);
         }
@@ -159,8 +177,9 @@ pub fn integrate_panels<F: Fn(f64) -> f64>(
             return Ok(total);
         };
         let mid = f64::midpoint(worst.a, worst.b);
-        let too_narrow =
-            (worst.b - worst.a) <= QUAD_MIN_WIDTH_ULPS * f64::EPSILON * mid.abs().max(1.0);
+        let too_narrow = mid == worst.a
+            || mid == worst.b
+            || (worst.b - worst.a) <= QUAD_MIN_WIDTH_ULPS * f64::EPSILON * mid.abs();
         if too_narrow || panels.len() >= QUAD_MAX_PANELS {
             return if err <= tol(total, QUAD_ACCEPT_REL_TOL) {
                 Ok(total)
@@ -187,6 +206,12 @@ pub fn integrate_finite<F: Fn(f64) -> f64>(
         return Err(CoreError::InvalidParameter(
             "quadrature bounds must be finite",
         ));
+    }
+    if !abs_tol.is_finite() {
+        return Err(CoreError::NotFinite);
+    }
+    if abs_tol < 0.0 {
+        return Err(CoreError::Negative);
     }
     if a == b {
         return Ok(0.0);
