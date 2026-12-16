@@ -5,6 +5,14 @@ All notable changes to `actuarial-core` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Use a shared compensated mean for empirical distributions and Euler allocations. Full-interval RVaR and zero-threshold TVaR now return zero capital even with signed cancellation.
+- Preserve small line contributions when aggregating opposing exposures. Reject nonfinite Euler results and retry overflowing sums with power-of-two scaling.
+- Stabilize dispersion and correlation for large offsets, and compensate aggregate loss moments without renormalizing truncated distributions.
+
 ## [0.2.2] - 2026-12-15
 
 ### Fixed

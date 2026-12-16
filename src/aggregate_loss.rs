@@ -33,8 +33,9 @@
 use std::f64::consts::TAU;
 
 use crate::error::CoreError;
+use crate::numerics::{Compensated, checked_sum, compensated_dot, finite};
 use crate::severity::SeverityDistribution;
-use crate::validate::validate_nonnegative_finite_slice;
+use crate::validate::{validate_finite_slice, validate_nonnegative_finite_slice};
 
 /// Maximum supported aggregate-loss lattice size (`2^24 = 16,777,216` points)
 /// to prevent unbounded allocations or `usize` overflow on untrusted inputs.
@@ -726,7 +727,7 @@ pub fn panjer_recursion_with_options(
         g = self_convolve_truncated(&g);
     }
 
-    let mut out = summarize_aggregate(frequency, severity_pmf, step, g);
+    let mut out = summarize_aggregate(frequency, severity_pmf, step, g)?;
     out.clipped_negative_mass = clipped_negative_mass;
     out.scaling_squaring_steps = squarings;
     Ok(out)
@@ -996,7 +997,7 @@ fn fft_aggregate_loss_core(
         }
     }
 
-    let mut out = summarize_aggregate(frequency, severity_pmf, step, g);
+    let mut out = summarize_aggregate(frequency, severity_pmf, step, g)?;
     out.aliasing_error_estimate = fft_aliasing_bound(&out, fft_size, theta);
     Ok(out)
 }
@@ -1114,7 +1115,7 @@ fn validate_compound_inputs(
         ));
     }
     validate_nonnegative_finite_slice(severity_pmf)?;
-    let sum_f: f64 = severity_pmf.iter().sum();
+    let sum_f = checked_sum(severity_pmf.iter().copied())?;
     if (sum_f - 1.0).abs() > 1e-6 {
         return Err(CoreError::InvalidParameter(
             "severity PMF must sum to 1.0 within 1e-6",
@@ -1128,48 +1129,60 @@ fn summarize_aggregate(
     severity_pmf: &[f64],
     step: f64,
     pmf: Vec<f64>,
-) -> AggregateLossDistribution {
-    // Exact moments of input discrete severity X (two-pass centered variance avoids cancellation).
-    let mut ex = 0.0;
-    for (k, &fk) in severity_pmf.iter().enumerate() {
-        ex += (k as f64 * step) * fk;
-    }
-    let mut var_x = 0.0;
-    for (k, &fk) in severity_pmf.iter().enumerate() {
-        let dx = k as f64 * step - ex;
-        var_x += dx * dx * fk;
-    }
-    let var_x = var_x.max(0.0);
+) -> Result<AggregateLossDistribution, CoreError> {
+    // Preserve truncated probability mass. Renormalizing would hide tail loss.
+    let moment = |pmf: &[f64], center: f64| {
+        finite(compensated_dot(
+            pmf.iter()
+                .enumerate()
+                .filter(|&(_, &p)| p != 0.0)
+                .map(|(k, &p)| {
+                    let dx = k as f64 * step - center;
+                    (dx, dx * p)
+                }),
+        ))
+    };
+    let ex = finite(compensated_dot(
+        severity_pmf
+            .iter()
+            .enumerate()
+            .filter(|&(_, &p)| p != 0.0)
+            .map(|(k, &p)| (k as f64 * step, p)),
+    ))?;
+    let var_x = moment(severity_pmf, ex)?;
     let en = frequency.mean();
     let var_n = frequency.variance();
     let exact_theoretical_mean = en * ex;
     let exact_theoretical_variance = en * var_x + var_n * ex * ex;
 
     let mut cdf = Vec::with_capacity(pmf.len());
-    let mut running = 0.0;
-    let mut mean = 0.0;
+    let mut running = Compensated::default();
+    let mut first = Compensated::default();
     for (k, &gk) in pmf.iter().enumerate() {
-        running += gk;
-        cdf.push(running);
-        mean += (k as f64 * step) * gk;
+        running.add(gk);
+        cdf.push(finite(running.value())?);
+        if gk != 0.0 {
+            first.add((k as f64 * step) * gk);
+        }
     }
-    let mut variance = 0.0;
-    for (k, &gk) in pmf.iter().enumerate() {
-        let dx = k as f64 * step - mean;
-        variance += dx * dx * gk;
-    }
-    let variance = variance.max(0.0);
+    let mean = finite(first.value())?;
+    let variance = moment(&pmf, mean)?;
     let relative_mean_error = if exact_theoretical_mean > 0.0 {
         (exact_theoretical_mean - mean) / exact_theoretical_mean
     } else {
         0.0
     };
 
-    AggregateLossDistribution {
+    validate_finite_slice(&[
+        exact_theoretical_mean,
+        exact_theoretical_variance,
+        relative_mean_error,
+    ])?;
+    Ok(AggregateLossDistribution {
         step,
         pmf,
         cdf,
-        total_mass: running,
+        total_mass: running.value(),
         mean,
         variance,
         std_dev: variance.sqrt(),
@@ -1179,7 +1192,7 @@ fn summarize_aggregate(
         aliasing_error_estimate: 0.0,
         clipped_negative_mass: 0.0,
         scaling_squaring_steps: 0,
-    }
+    })
 }
 
 /// Build exact forward twiddle factors `exp(-i * 2*pi*k / n)` for `k = 0..n/2`.

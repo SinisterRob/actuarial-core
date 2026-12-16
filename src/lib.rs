@@ -20,6 +20,7 @@ pub mod fitting;
 pub mod frequency;
 pub mod layers;
 pub mod linalg;
+mod numerics;
 pub mod optimize;
 pub mod prelude;
 pub mod quadrature;

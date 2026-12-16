@@ -19,6 +19,7 @@
 //!   against realized outcomes.
 
 use crate::error::CoreError;
+use crate::numerics::{Dispersion, checked_weighted_mean, scaled_mean};
 use crate::validate::validate_finite_slice;
 
 /// Borrowed view over an empirical reserve-distribution sample vector with
@@ -186,29 +187,17 @@ fn select_quantile_in_place(buf: &mut [f64], p: f64) -> f64 {
 
 /// Arithmetic mean of a reserve sample (`O(n)` without sorting).
 pub fn mean(values: &[f64]) -> Result<f64, CoreError> {
-    if values.is_empty() {
-        return Err(CoreError::ShapeMismatch);
-    }
-    validate_finite_slice(values)?;
-    Ok(values.iter().sum::<f64>() / values.len() as f64)
+    scaled_mean(values)
 }
 
 /// Sample variance of a reserve sample.
 pub fn variance(values: &[f64]) -> Result<f64, CoreError> {
-    let avg = mean(values)?;
-    if values.len() <= 1 {
-        return Ok(0.0);
-    }
-    Ok(values
-        .iter()
-        .map(|value| (value - avg).powi(2))
-        .sum::<f64>()
-        / (values.len() as f64 - 1.0))
+    Dispersion::sample(values, mean(values)?).variance()
 }
 
 /// Sample standard deviation of a reserve sample.
 pub fn std_dev(values: &[f64]) -> Result<f64, CoreError> {
-    Ok(variance(values)?.sqrt())
+    Dispersion::sample(values, mean(values)?).sd()
 }
 
 /// Empirical quantile with upper-rank selection (`ceil(p * N) - 1`) in `O(n)`.
@@ -249,18 +238,13 @@ pub fn var_least_index(sample_count: usize, p: f64) -> Result<usize, CoreError> 
 /// Use [`tvar_coherent`] for the CAS Monograph No. 15 coherent TVaR.
 pub fn tvar(values: &[f64], p: f64) -> Result<f64, CoreError> {
     let threshold = quantile(values, p)?;
-    let mut sum = 0.0;
-    let mut count = 0usize;
-    for &value in values {
-        if value >= threshold {
-            sum += value;
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return Ok(threshold);
-    }
-    Ok(sum / count as f64)
+    checked_weighted_mean(
+        values
+            .iter()
+            .copied()
+            .filter(|&x| x >= threshold)
+            .map(|x| (x, 1.0)),
+    )
 }
 
 /// Exact coherent Tail Value at Risk `TVaR_p(X) = (1 / (1 - p)) ∫_p^1 F^-(s) ds`
@@ -276,7 +260,7 @@ pub fn tvar_coherent(values: &[f64], p: f64) -> Result<f64, CoreError> {
     validate_finite_slice(values)?;
     let n_len = values.len();
     if p <= 0.0 {
-        return Ok(values.iter().sum::<f64>() / n_len as f64);
+        return mean(values);
     }
     if p >= 1.0 {
         return Ok(values.iter().copied().fold(f64::NEG_INFINITY, f64::max));
@@ -290,9 +274,8 @@ pub fn tvar_coherent(values: &[f64], p: f64) -> Result<f64, CoreError> {
     // the exact upper-tail multiset (sum is order-invariant).
     let mut buf = values.to_vec();
     let (_, nth, upper) = buf.select_nth_unstable_by(n_idx, f64::total_cmp);
-    let t1: f64 = upper.iter().sum();
-    let t2 = ((n_idx + 1) as f64 - pn) * *nth;
-    Ok((t1 + t2) / ((1.0 - p) * n_len as f64))
+    let fractional = (n_idx + 1) as f64 - pn;
+    checked_weighted_mean(upper.iter().map(|&x| (x, 1.0)).chain([(*nth, fractional)]))
 }
 
 /// Range Value at Risk `RVaR_{p_low, p_high}(X)` (Cont et al. 2010; CAS
@@ -309,6 +292,9 @@ pub fn rvar(values: &[f64], p_low: f64, p_high: f64) -> Result<f64, CoreError> {
         return Err(CoreError::ShapeMismatch);
     }
     let n_len = values.len();
+    if p_low == 0.0 && p_high == 1.0 {
+        return mean(values);
+    }
     let n = n_len as f64;
     let lo_idx = ((p_low * n).floor() as usize).min(n_len - 1);
     let hi_idx = ((p_high * n).ceil() as usize)
@@ -332,28 +318,15 @@ pub fn rvar(values: &[f64], p_low: f64, p_high: f64) -> Result<f64, CoreError> {
     // Cascading O(n) partial selection isolates the exact [lo_idx..=hi_idx] band.
     let (_, hi_val_ref, _) = work.select_nth_unstable_by(hi_idx, f64::total_cmp);
     let hi_val = *hi_val_ref;
-    let (lo_val, mid_slice) = if lo_idx == hi_idx {
-        (hi_val, &work[0..0])
-    } else {
-        let (_, lo_val_ref, right) = work[..hi_idx].select_nth_unstable_by(lo_idx, f64::total_cmp);
-        (*lo_val_ref, &*right)
-    };
-    let mut integral = 0.0;
-    let lo_w = ((lo_idx + 1) as f64 / n).min(p_high) - (lo_idx as f64 / n).max(p_low);
-    if lo_w > 0.0 {
-        integral += lo_w * lo_val;
-    }
-    if hi_idx > lo_idx {
-        let hi_w = ((hi_idx + 1) as f64 / n).min(p_high) - (hi_idx as f64 / n).max(p_low);
-        if hi_w > 0.0 {
-            integral += hi_w * hi_val;
-        }
-        let inv_n = 1.0 / n;
-        for &x in mid_slice {
-            integral += inv_n * x;
-        }
-    }
-    Ok(integral / (p_high - p_low))
+    let (_, lo_val, mid_slice) = work[..hi_idx].select_nth_unstable_by(lo_idx, f64::total_cmp);
+    let lo_w = ((lo_idx + 1) as f64 / n - p_low).max(0.0);
+    let hi_w = (p_high - hi_idx as f64 / n).max(0.0);
+    checked_weighted_mean(
+        mid_slice
+            .iter()
+            .map(|&x| (x, 1.0 / n))
+            .chain([(*lo_val, lo_w), (hi_val, hi_w)]),
+    )
 }
 
 /// Empirical probability that reserve exceeds `threshold`.
@@ -411,67 +384,13 @@ pub fn summarize_with_scratch(
         });
     }
 
-    // 4-way unrolled Neumaier compensated sum: auto-vectorizes while eliminating
-    // floating-point drift on N >= 10^6 simulation draws. Any NaN/Inf poisons
-    // the sum irreversibly so a single post-loop finiteness check suffices.
-    let mut s0 = 0.0;
-    let mut c0 = 0.0;
-    let mut s1 = 0.0;
-    let mut c1 = 0.0;
-    let mut s2 = 0.0;
-    let mut c2 = 0.0;
-    let mut s3 = 0.0;
-    let mut c3 = 0.0;
-    let neumaier = |sum: &mut f64, comp: &mut f64, v: f64| {
-        let t = *sum + v;
-        if sum.abs() >= v.abs() {
-            *comp += (*sum - t) + v;
-        } else {
-            *comp += (v - t) + *sum;
-        }
-        *sum = t;
-    };
-    let (chunks, rem) = values.as_chunks::<4>();
-    for chunk in chunks {
-        neumaier(&mut s0, &mut c0, chunk[0]);
-        neumaier(&mut s1, &mut c1, chunk[1]);
-        neumaier(&mut s2, &mut c2, chunk[2]);
-        neumaier(&mut s3, &mut c3, chunk[3]);
+    if !already_finite {
+        validate_finite_slice(values)?;
     }
-    for &v in rem {
-        neumaier(&mut s0, &mut c0, v);
-    }
-    let total_sum = ((s0 + c0) + (s1 + c1)) + ((s2 + c2) + (s3 + c3));
-    if !already_finite && !total_sum.is_finite() {
-        return Err(CoreError::NotFinite);
-    }
-
-    let n = len as f64;
-    let avg = total_sum / n;
-    let var = if len <= 1 {
-        0.0
-    } else {
-        let mut v0 = 0.0;
-        let mut v1 = 0.0;
-        let mut v2 = 0.0;
-        let mut v3 = 0.0;
-        let (chunks, rem) = values.as_chunks::<4>();
-        for chunk in chunks {
-            let d0 = chunk[0] - avg;
-            let d1 = chunk[1] - avg;
-            let d2 = chunk[2] - avg;
-            let d3 = chunk[3] - avg;
-            v0 += d0 * d0;
-            v1 += d1 * d1;
-            v2 += d2 * d2;
-            v3 += d3 * d3;
-        }
-        for &val in rem {
-            let d = val - avg;
-            v0 += d * d;
-        }
-        ((v0 + v1) + (v2 + v3)) / (n - 1.0)
-    };
+    let avg = scaled_mean(values)?;
+    let dispersion = Dispersion::sample(values, avg);
+    let sd = dispersion.sd()?;
+    let var = dispersion.variance()?;
 
     buf.clear();
     buf.extend_from_slice(values);
@@ -523,7 +442,7 @@ pub fn summarize_with_scratch(
     Ok(EmpiricalDistributionSummary {
         mean: avg,
         variance: var,
-        std_dev: var.sqrt(),
+        std_dev: sd,
         p50,
         p75,
         p90,

@@ -470,78 +470,40 @@ pub fn average_ranks(values: &[f64]) -> Vec<f64> {
 
 /// Sample Pearson correlation between two equal-length slices (`NaN` when
 /// undefined: fewer than 2 points, length mismatch, a constant column, or
-/// non-finite data). Falls back to a rescaled computation when the direct
-/// sums overflow or underflow, so extreme monetary scales are handled.
+/// non-finite data). Centers and scales each column before computing compensated cross-products.
 pub fn pearson_correlation(x: &[f64], y: &[f64]) -> f64 {
     let n = x.len();
     if n < 2 || n != y.len() {
         return f64::NAN;
     }
-    let nf = n as f64;
-    let mx = x.iter().sum::<f64>() / nf;
-    let my = y.iter().sum::<f64>() / nf;
-    let mut sxx = 0.0;
-    let mut syy = 0.0;
-    let mut sxy = 0.0;
-    for (&a, &b) in x.iter().zip(y.iter()) {
-        let dx = a - mx;
-        let dy = b - my;
-        sxx += dx * dx;
-        syy += dy * dy;
-        sxy += dx * dy;
-    }
-    let denom = (sxx * syy).sqrt();
-    if sxx.is_normal()
-        && syy.is_normal()
-        && denom.is_normal()
-        && sxy.is_finite()
-        && x.iter().any(|&value| value != x[0])
-        && y.iter().any(|&value| value != y[0])
-    {
-        (sxy / denom).clamp(-1.0, 1.0)
-    } else {
-        scaled_pearson(x, y)
-    }
+    scaled_pearson(x, y)
 }
 
 /// Pearson after rescaling each column to avoid overflow or underflow.
 pub fn scaled_pearson(x: &[f64], y: &[f64]) -> f64 {
-    let max_abs = |values: &[f64]| {
-        values.iter().try_fold(0.0_f64, |scale, &value| {
-            value.is_finite().then(|| scale.max(value.abs()))
-        })
-    };
-    let (Some(scale_x), Some(scale_y)) = (max_abs(x), max_abs(y)) else {
-        return f64::NAN;
-    };
-    if scale_x == 0.0 || scale_y == 0.0 {
+    use crate::numerics::{Centered, Compensated, scaled_mean};
+    if x.len() < 2 || x.len() != y.len() {
         return f64::NAN;
     }
-
-    // Centering near the first observation keeps small differences between
-    // large, nearly equal values when shifting by that observation is finite.
-    let shifted = |value: f64, anchor: f64, scale: f64| {
-        let delta = value - anchor;
-        if delta.is_finite() {
-            delta / scale
-        } else {
-            value / scale - anchor / scale
-        }
+    let (Ok(mx), Ok(my)) = (scaled_mean(x), scaled_mean(y)) else {
+        return f64::NAN;
     };
-    let scaled_x = |value| shifted(value, x[0], scale_x);
-    let scaled_y = |value| shifted(value, y[0], scale_y);
-    let n = x.len() as f64;
-    let mx = x.iter().copied().map(scaled_x).sum::<f64>() / n;
-    let my = y.iter().copied().map(scaled_y).sum::<f64>() / n;
-    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    let cx = Centered::new(x, mx);
+    let cy = Centered::new(y, my);
+    if cx.scale == 0.0 || cy.scale == 0.0 {
+        return f64::NAN;
+    }
+    let mut xx = Compensated::default();
+    let mut yy = Compensated::default();
+    let mut xy = Compensated::default();
     for (&a, &b) in x.iter().zip(y) {
-        let dx = scaled_x(a) - mx;
-        let dy = scaled_y(b) - my;
-        sxx += dx * dx;
-        syy += dy * dy;
-        sxy += dx * dy;
+        let dx = cx.unit(a);
+        let dy = cy.unit(b);
+        xx.add(dx * dx);
+        yy.add(dy * dy);
+        xy.add(dx * dy);
     }
-    (sxy / (sxx.sqrt() * syy.sqrt())).clamp(-1.0, 1.0)
+    (xy.value() / (xx.value().sqrt() * yy.value().sqrt())).clamp(-1., 1.)
 }
 
 /// Tie-adjusted Spearman rank correlation between two equal-length slices

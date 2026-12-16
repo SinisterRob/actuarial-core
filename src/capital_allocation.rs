@@ -36,6 +36,10 @@
 
 use crate::distribution::{mean, rvar, tvar_coherent, validate_prob};
 use crate::error::CoreError;
+use crate::numerics::{
+    Centered, Compensated, checked_sum, checked_weighted_mean, compensated_sum, finite,
+    normalized_moments,
+};
 use crate::validate::validate_finite_slice;
 
 /// Output of an Euler coherent risk-measure capital allocation across `d` lines.
@@ -104,9 +108,9 @@ pub fn euler_tvar_allocation(
     alpha: f64,
 ) -> Result<EulerAllocationResult, CoreError> {
     validate_prob(alpha)?;
-    let (d, n, total) = validate_and_sum_lines(lines)?;
+    let (d, _, total) = validate_and_sum_lines(lines)?;
     let (sparse_weights, portfolio_risk_measure) =
-        coherent_interval_sparse_weights(&total, alpha, 1.0);
+        coherent_interval_sparse_weights(&total, alpha, 1.0)?;
 
     let standalone_risk_measures = lines
         .iter()
@@ -118,7 +122,7 @@ pub fn euler_tvar_allocation(
         &total,
         &sparse_weights,
         d,
-        n,
+        alpha == 0.0,
         portfolio_risk_measure,
         standalone_risk_measures,
     )
@@ -138,7 +142,7 @@ pub fn tvar_scenario_weights(portfolio_losses: &[f64], alpha: f64) -> Result<Vec
         return Err(CoreError::ShapeMismatch);
     }
     validate_finite_slice(portfolio_losses)?;
-    let (sparse, _) = coherent_interval_sparse_weights(portfolio_losses, alpha, 1.0);
+    let (sparse, _) = coherent_interval_sparse_weights(portfolio_losses, alpha, 1.0)?;
     let mut weights = vec![0.0; portfolio_losses.len()];
     for (scenario, weight) in sparse {
         weights[scenario] = weight;
@@ -167,9 +171,9 @@ pub fn euler_rvar_allocation(
             "euler_rvar_allocation requires p_low < p_high",
         ));
     }
-    let (d, n, total) = validate_and_sum_lines(lines)?;
+    let (d, _, total) = validate_and_sum_lines(lines)?;
     let (sparse_weights, portfolio_risk_measure) =
-        coherent_interval_sparse_weights(&total, p_low, p_high);
+        coherent_interval_sparse_weights(&total, p_low, p_high)?;
 
     let standalone_risk_measures = lines
         .iter()
@@ -181,7 +185,7 @@ pub fn euler_rvar_allocation(
         &total,
         &sparse_weights,
         d,
-        n,
+        p_low == 0.0 && p_high == 1.0,
         portfolio_risk_measure,
         standalone_risk_measures,
     )
@@ -206,14 +210,12 @@ pub fn euler_sd_allocation(
     let denom = if n > 1 { nf - 1.0 } else { 1.0 };
 
     let portfolio_mean = mean(&total)?;
-    let total_scale = total
-        .iter()
-        .map(|&s| (s - portfolio_mean).abs())
-        .fold(0.0_f64, f64::max);
+    let portfolio = Centered::new(&total, portfolio_mean);
+    let total_scale = portfolio.scale;
     let total_sd = if n > 1 && total_scale > 0.0 {
         // Reuse the portfolio buffer for all line covariances.
         for s in &mut total {
-            *s = (*s - portfolio_mean) / total_scale;
+            *s = portfolio.unit(*s);
         }
         let scaled_var = compensated_sum(total.iter().map(|s| s * s)) / denom;
         total_scale * scaled_var.sqrt()
@@ -233,35 +235,13 @@ pub fn euler_sd_allocation(
 
     for &col in lines {
         let mu_i = mean(col)?;
-        let col_scale = col
-            .iter()
-            .map(|&x| (x - mu_i).abs())
-            .fold(0.0_f64, f64::max);
+        let center = Centered::new(col, mu_i);
+        let col_scale = center.scale;
         let (sd_i, cap_i) = if n > 1 && col_scale > 0.0 {
-            // Share each normalized deviation across variance and covariance.
-            // Scaling avoids overflow for losses around 1e160.
-            // Independent lanes let the compiler vectorize the compensated sums.
-            let mut variances: [Compensated; 4] = Default::default();
-            let mut covariances: [Compensated; 4] = Default::default();
-            let (blocks, tail) = col.as_chunks::<4>();
-            let (totals, rest) = total.as_chunks::<4>();
-            for (x, z) in blocks.iter().zip(totals) {
-                for i in 0..4 {
-                    let y = (x[i] - mu_i) / col_scale;
-                    variances[i].add(y * y);
-                    covariances[i].add(y * z[i]);
-                }
-            }
-            let mut variance = Compensated::merge(variances);
-            let mut covariance = Compensated::merge(covariances);
-            for (&x, &z) in tail.iter().zip(rest) {
-                let y = (x - mu_i) / col_scale;
-                variance.add(y * y);
-                covariance.add(y * z);
-            }
-            let sd = col_scale * (variance.value() / denom).sqrt();
+            let (variance, covariance) = normalized_moments(col, center, &total);
+            let sd = col_scale * (variance / denom).sqrt();
             let capital = if total_sd > 0.0 {
-                kappa * col_scale * ((covariance.value() / denom) / (total_sd / total_scale))
+                kappa * (col_scale * ((covariance / denom) / (total_sd / total_scale)))
             } else {
                 0.0
             };
@@ -280,14 +260,15 @@ pub fn euler_sd_allocation(
         allocated_total.push(alloc_tot);
     }
 
-    Ok(finalize_euler_struct(
+    finalize_euler_struct(
+        kappa * total_sd,
         portfolio_risk_measure,
         portfolio_mean,
         standalone_means,
         standalone_risk_measures,
         allocated_total,
         allocated_capital,
-    ))
+    )
 }
 
 /// Compute Myers & Read (2001) marginal default-put surplus allocation across
@@ -455,54 +436,37 @@ fn validate_and_sum_lines(lines: &[&[f64]]) -> Result<(usize, usize, Vec<f64>), 
         }
         validate_finite_slice(col)?;
     }
-    let mut total = vec![0.0; n];
-    for &col in lines {
-        for k in 0..n {
-            total[k] += col[k];
+    // Avoid an accumulator per scenario. Two terms already round just once.
+    let total: Vec<_> = match lines {
+        [one] => one.to_vec(),
+        [a, b] => a.iter().zip(*b).map(|(x, y)| x + y).collect(),
+        _ => {
+            // Traverse each line contiguously and keep both the partial
+            // sums and their corrections in a small reusable stack buffer.
+            const BLOCK: usize = 128;
+            let mut result = Vec::with_capacity(n);
+            for start in (0..n).step_by(BLOCK) {
+                let end = n.min(start + BLOCK);
+                let mut sums = [const { Compensated::new() }; BLOCK];
+                for line in lines {
+                    for (acc, &x) in sums.iter_mut().zip(&line[start..end]) {
+                        acc.add(x);
+                    }
+                }
+                for (i, acc) in sums[..end - start].iter().enumerate() {
+                    let value = acc.value();
+                    result.push(if value.is_finite() {
+                        value
+                    } else {
+                        checked_sum(lines.iter().map(|col| col[start + i]))?
+                    });
+                }
+            }
+            result
         }
-    }
+    };
     validate_finite_slice(&total)?;
     Ok((lines.len(), n, total))
-}
-
-// Neumaier compensation preserves small terms when signed contributions cancel.
-#[derive(Default)]
-struct Compensated {
-    sum: f64,
-    correction: f64,
-}
-
-impl Compensated {
-    fn merge(lanes: [Self; 4]) -> Self {
-        let mut merged = Self::default();
-        for lane in lanes {
-            merged.add(lane.sum);
-            merged.add(lane.correction);
-        }
-        merged
-    }
-
-    fn add(&mut self, value: f64) {
-        let next = self.sum + value;
-        self.correction += if self.sum.abs() >= value.abs() {
-            (self.sum - next) + value
-        } else {
-            (value - next) + self.sum
-        };
-        self.sum = next;
-    }
-
-    fn value(self) -> f64 {
-        self.sum + self.correction
-    }
-}
-
-fn compensated_sum(values: impl Iterator<Item = f64>) -> f64 {
-    let mut acc = Compensated::default();
-    for value in values {
-        acc.add(value);
-    }
-    acc.value()
 }
 
 /// Exact O(N) tie-symmetric sparse scenario weights `(idx, w_idx)` (`sum w == 1`)
@@ -512,15 +476,15 @@ fn coherent_interval_sparse_weights(
     total: &[f64],
     p_low: f64,
     p_high: f64,
-) -> (Vec<(usize, f64)>, f64) {
+) -> Result<(Vec<(usize, f64)>, f64), CoreError> {
     let n = total.len();
     let nf = n as f64;
 
     if p_low == 0.0 && p_high == 1.0 {
         let weight = 1.0 / nf;
         let sparse = (0..n).map(|idx| (idx, weight)).collect();
-        let portfolio_risk = compensated_sum(total.iter().map(|&value| weight * value));
-        return (sparse, portfolio_risk);
+        let portfolio_risk = mean(total)?;
+        return Ok((sparse, portfolio_risk));
     }
 
     if p_low >= 1.0 {
@@ -541,7 +505,7 @@ fn coherent_interval_sparse_weights(
         for pair in &mut sparse {
             pair.1 = w;
         }
-        return (sparse, max_val);
+        return Ok((sparse, max_val));
     }
 
     let width = p_high - p_low;
@@ -576,7 +540,7 @@ fn coherent_interval_sparse_weights(
         for pair in &mut sparse {
             pair.1 = w;
         }
-        return (sparse, v_lo);
+        return Ok((sparse, v_lo));
     }
 
     // Single O(N) pass: collect interior elements (v_lo < v < v_hi) directly with exact
@@ -623,8 +587,8 @@ fn coherent_interval_sparse_weights(
         }
     }
 
-    let portfolio_risk = compensated_sum(sparse.iter().map(|&(i, w)| w * total[i]));
-    (sparse, portfolio_risk)
+    let portfolio_risk = checked_weighted_mean(sparse.iter().map(|&(i, w)| (total[i], w)))?;
+    Ok((sparse, portfolio_risk))
 }
 
 fn build_euler_result(
@@ -632,7 +596,7 @@ fn build_euler_result(
     total: &[f64],
     sparse_weights: &[(usize, f64)],
     d: usize,
-    _n: usize,
+    full_interval: bool,
     portfolio_risk_measure: f64,
     standalone_risk_measures: Vec<f64>,
 ) -> Result<EulerAllocationResult, CoreError> {
@@ -643,31 +607,37 @@ fn build_euler_result(
 
     for &col in lines {
         let mu_i = mean(col)?;
-        let ac_i = compensated_sum(sparse_weights.iter().map(|&(idx, w)| w * col[idx]));
+        let ac_i = if full_interval {
+            mu_i
+        } else {
+            checked_weighted_mean(sparse_weights.iter().map(|&(idx, w)| (col[idx], w)))?
+        };
         standalone_means.push(mu_i);
         allocated_total.push(ac_i);
         allocated_capital.push(ac_i - mu_i);
     }
 
-    Ok(finalize_euler_struct(
+    finalize_euler_struct(
+        portfolio_risk_measure - portfolio_mean,
         portfolio_risk_measure,
         portfolio_mean,
         standalone_means,
         standalone_risk_measures,
         allocated_total,
         allocated_capital,
-    ))
+    )
 }
 
 fn finalize_euler_struct(
+    portfolio_risk_capital: f64,
     portfolio_risk_measure: f64,
     portfolio_mean: f64,
     standalone_means: Vec<f64>,
     standalone_risk_measures: Vec<f64>,
     allocated_total: Vec<f64>,
     allocated_capital: Vec<f64>,
-) -> EulerAllocationResult {
-    let portfolio_risk_capital = portfolio_risk_measure - portfolio_mean;
+) -> Result<EulerAllocationResult, CoreError> {
+    finite(portfolio_risk_capital)?;
     let allocation_shares: Vec<f64> = allocated_total
         .iter()
         .map(|&ac| {
@@ -683,14 +653,22 @@ fn finalize_euler_struct(
         .zip(allocated_total.iter())
         .map(|(&s, &a)| s - a)
         .collect();
-    let sum_standalone: f64 = standalone_risk_measures.iter().sum();
+    let sum_standalone = checked_sum(standalone_risk_measures.iter().copied())?;
     let diversification_ratio = if sum_standalone.abs() > 0.0 {
         portfolio_risk_measure / sum_standalone
     } else {
         1.0
     };
 
-    EulerAllocationResult {
+    for field in [
+        &allocated_capital,
+        &allocation_shares,
+        &diversification_credit,
+    ] {
+        validate_finite_slice(field)?;
+    }
+    finite(diversification_ratio)?;
+    Ok(EulerAllocationResult {
         portfolio_risk_measure,
         portfolio_mean,
         portfolio_risk_capital,
@@ -701,7 +679,7 @@ fn finalize_euler_struct(
         allocation_shares,
         diversification_credit,
         diversification_ratio,
-    }
+    })
 }
 
 #[cfg(test)]
