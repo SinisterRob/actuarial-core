@@ -44,6 +44,13 @@ On unmodified `907cdcd`, the [13 Sprint 1 audit tests](../tests/core_audit.rs) r
 | **AC16** | `reserving` | [Copula frailty](../src/copulas.rs): public `sample_ln_gamma` returned `NaN`/looped on `shape <= 0` or non-finite `shape`. | Return `f64::NAN` immediately when `!(shape > 0.0) \|\| !shape.is_finite()`. |
 | **AC17** | all 4 kernels | [Special functions](../src/special.rs): `cargo +nightly miri test --lib` exposed ~2000× libm error amplification in `ln_gamma_ratio(999.999, 0.5)` from differencing `ln_gamma(a + b) - ln_gamma(a)` below `a = 1000`. | Lower the Stirling switch to `a >= 32` with the `z^-7` term (truncation `< 3e-17`); `cargo +nightly miri test --locked --lib` now passes **31 / 31** and all 16 `ln_gamma_ratio` MPFR checks pass. |
 
+## Sprint 4: What changed and why (AC18–AC19)
+
+| ID | Callers | Reproducer or contract | Resolution |
+| --- | --- | --- | --- |
+| **AC18** | all 4 kernels | [Incomplete gamma](../src/special.rs): for `a >= 1e7`, the 50,000-iteration cap in `gamma_p` / `gamma_q` truncated far before convergence (`gamma_p(1e10, 1e10)` returned `0.1915` instead of `0.50000133` — 62% error). | Switch to Temme's (1979) `O(1)` uniform asymptotic expansion (`gamma_p_temme`, `gamma_q_temme`, `log_gamma_q_temme`) for `a >= 1e7` with saddle-point log-tail cancellation; verified continuity across `a = 1e7` and 536/536 256-bit MPFR checks. |
+| **AC19** | `reinsurance` | [Distortions](../src/distortions.rs): `cargo mutants` identified untested boundary mutations in `Distortion::validate`, `Ccoc::eval`, `Tvar::derivative`, and `eval_slice`. | Added exact boundary and formula assertions in `tests/core_audit.rs` (`ac19_distortion_validation_ccoc_and_derivative_boundaries`). |
+
 ## Verification & downstream isolation
 
 - **Unit & regression tests**: `94 passed, 0 failed` (`80` baseline + `13` in `tests/core_audit.rs` + `1` new invariant test in `tests/invariants.rs`).

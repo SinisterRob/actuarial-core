@@ -5,6 +5,16 @@ All notable changes to `actuarial-core` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.6] - 2026-12-16
+
+### Fixed
+
+- **`special`**: add Temme's (1979) `O(1)` uniform asymptotic expansion (`gamma_p_temme`, `gamma_q_temme`, `log_gamma_q_temme`) for `a >= 1e7`, eliminating premature 50,000-iteration series truncation (previously `gamma_p(1e10, 1e10)` returned `~0.19` instead of `~0.50`) while preserving continuity across `a = 1e7` and finite log-space upper tails.
+
+### Verification
+
+- Added AC18–AC19 regressions in `tests/core_audit.rs` (closing surviving `cargo mutants` boundaries in `distortions.rs` and huge-shape incomplete gamma), expanded the 256-bit MPFR suite to 536 checks, and verified `rk-audit` Core profile on `v0.2.6`.
+
 ## [0.2.5] - 2026-12-16
 
 ### Fixed

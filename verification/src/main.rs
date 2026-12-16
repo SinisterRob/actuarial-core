@@ -7,7 +7,7 @@ use actuarial_core::{
     frequency::{ZeroModifiedFrequency, frequency_cdf, frequency_pmf},
     linalg::{cholesky_solve, jacobi_eigen_symmetric, solve_general},
     severity::SeverityDistribution as S,
-    special::{gamma_p, ln_gamma_ratio, normal_cdf},
+    special::{gamma_p, gamma_q, ln_gamma_ratio, normal_cdf},
 };
 use rug::{Float, ops::Pow};
 use serde_json::json;
@@ -287,6 +287,16 @@ fn main() {
                 64,
             );
         }
+    }
+    // Sprint 4 MPFR checks: Temme uniform asymptotic for huge-shape gamma_p / gamma_q.
+    // Exact asymptotic at x = a: P(a, a) = 1/2 + 1/(3*sqrt(2*pi*a)) + O(a^{-3/2}).
+    for a in [1e7_f64, 1e10_f64, 1e12_f64] {
+        let tau = mp(std::f64::consts::TAU);
+        let lead = mp(1.0) / (mp(3.0) * (tau * a).sqrt());
+        let ref_p = mp(0.5) + &lead;
+        let ref_q = mp(0.5) - &lead;
+        check("gamma_p_temme", format!("{a:e}"), gamma_p(a, a), ref_p, 2048);
+        check("gamma_q_temme", format!("{a:e}"), gamma_q(a, a), ref_q, 2048);
     }
     println!("{}", json!(rows));
     if failures > 0 {

@@ -405,3 +405,153 @@ fn ac15_severity_log_likelihood_validates_observations() {
         Err(CoreError::InvalidParameter(_))
     ));
 }
+
+// ===========================================================================
+// AC18: Incomplete gamma convergence for huge shape a >= 1e7
+// ===========================================================================
+
+#[test]
+fn ac18_incomplete_gamma_converges_for_huge_shape() {
+    // At a = 1e10, x = 1e10, exact P(a, a) ≈ 0.5 + 1/(3*sqrt(2*pi*a)) ≈ 0.50000133.
+    // The 50,000-iteration series cap previously truncated early and returned ~0.19!
+    let a = 1e10_f64;
+    let expected_p = 0.5 + 1.0 / (3.0 * (std::f64::consts::TAU * a).sqrt());
+    let expected_q = 1.0 - expected_p;
+    let p = gamma_p(a, a);
+    let q = gamma_q(a, a);
+    assert!(
+        (p - expected_p).abs() < 1e-11,
+        "gamma_p(1e10, 1e10) = {p} (expected {expected_p})"
+    );
+    assert!(
+        (q - expected_q).abs() < 1e-11,
+        "gamma_q(1e10, 1e10) = {q} (expected {expected_q})"
+    );
+    // Away from the mean: x = a + 2 * sqrt(a) => P ≈ Phi(2) ≈ 0.97725.
+    let x_hi = a + 2.0 * a.sqrt();
+    let q_hi = gamma_q(a, x_hi);
+    assert!(
+        (q_hi - 0.022_750_131_9).abs() < 1e-4,
+        "gamma_q(1e10, a + 2*sqrt(a)) = {q_hi}"
+    );
+    // Deep upper tail: log_gamma_q must stay finite without underflow.
+    let lq_deep = log_gamma_q(a, a + 50.0 * a.sqrt());
+    assert!(
+        lq_deep.is_finite() && lq_deep < -1000.0,
+        "lq_deep={lq_deep}"
+    );
+
+    // Continuity across the a = 1e7 series/CF <-> Temme boundary.
+    let p_below = gamma_p(9_999_999.0, 9_999_999.0);
+    let p_at = gamma_p(10_000_000.0, 10_000_000.0);
+    assert!(
+        (p_below - p_at).abs() < 1e-10,
+        "boundary jump: {p_below} vs {p_at}"
+    );
+}
+
+// ===========================================================================
+// AC19: Distortion validation, CCoC formula, and derivative boundary mutants
+// ===========================================================================
+
+#[test]
+fn ac19_distortion_validation_ccoc_and_derivative_boundaries() {
+    // Exact boundary accept/reject for every Distortion variant.
+    assert!(Distortion::Ccoc { r: 0.0 }.validate().is_ok());
+    assert!(Distortion::Ccoc { r: -1e-9 }.validate().is_err());
+    assert!(Distortion::Ccoc { r: f64::NAN }.validate().is_err());
+
+    assert!(
+        Distortion::ProportionalHazard { alpha: 1.0 }
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        Distortion::ProportionalHazard { alpha: 0.0 }
+            .validate()
+            .is_err()
+    );
+    assert!(
+        Distortion::ProportionalHazard { alpha: 1.0001 }
+            .validate()
+            .is_err()
+    );
+
+    assert!(Distortion::Wang { lambda: 0.0 }.validate().is_ok());
+    assert!(Distortion::Wang { lambda: -1e-9 }.validate().is_err());
+
+    assert!(
+        Distortion::WangT {
+            lambda: 0.0,
+            df: 5.0
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        Distortion::WangT {
+            lambda: -1e-9,
+            df: 5.0
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Distortion::WangT {
+            lambda: 0.0,
+            df: 0.0
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Distortion::WangT {
+            lambda: f64::NAN,
+            df: 5.0
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Distortion::WangT {
+            lambda: 0.0,
+            df: f64::NAN
+        }
+        .validate()
+        .is_err()
+    );
+
+    assert!(Distortion::DualMoment { beta: 1.0 }.validate().is_ok());
+    assert!(Distortion::DualMoment { beta: 0.999 }.validate().is_err());
+
+    assert!(Distortion::Tvar { p: 0.0 }.validate().is_ok());
+    assert!(Distortion::Tvar { p: -1e-9 }.validate().is_err());
+    assert!(Distortion::Tvar { p: 1.0 }.validate().is_err());
+
+    // Exact CCoC value: r = 0.25, s = 0.4 => (0.4 + 0.25) / 1.25 = 0.52.
+    let ccoc = Distortion::Ccoc { r: 0.25 };
+    assert!((ccoc.eval(0.4) - 0.52).abs() < 1e-15);
+    assert!((ccoc.derivative(0.4) - 0.8).abs() < 1e-15);
+
+    // Derivative boundary contract: 0.0 at endpoints s = 0.0 and s = 1.0, NaN at NaN.
+    for d in [
+        ccoc,
+        Distortion::ProportionalHazard { alpha: 0.5 },
+        Distortion::DualMoment { beta: 2.0 },
+        Distortion::Tvar { p: 0.5 },
+    ] {
+        assert_eq!(d.derivative(0.0), 0.0);
+        assert_eq!(d.derivative(1.0), 0.0);
+        assert!(d.derivative(f64::NAN).is_nan());
+    }
+    // Tvar derivative at exact kink s == 1 - p returns 0.0, below returns 1/(1-p).
+    let tv = Distortion::Tvar { p: 0.25 };
+    assert!((tv.derivative(0.5) - 4.0 / 3.0).abs() < 1e-15);
+    assert_eq!(tv.derivative(0.75), 0.0);
+    // eval_slice writes exact values and rejects shape mismatch.
+    let mut out = [0.0; 2];
+    ccoc.eval_slice(&[0.0, 0.4], &mut out).unwrap();
+    assert_eq!(out[0], 0.0);
+    assert!((out[1] - 0.52).abs() < 1e-15);
+    assert!(ccoc.eval_slice(&[0.0], &mut out).is_err());
+}

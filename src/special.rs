@@ -554,6 +554,9 @@ pub fn gamma_q(a: f64, x: f64) -> f64 {
     if x.is_infinite() {
         return 0.0;
     }
+    if a >= TEMME_MIN_SHAPE {
+        return gamma_q_temme(a, x);
+    }
     if a < 1.0 && x <= SMALL_SHAPE_MAX_X {
         gamma_q_small_shape(a, x).clamp(0.0, 1.0)
     } else if x >= a + 1.0 {
@@ -577,6 +580,9 @@ pub fn log_gamma_q(a: f64, x: f64) -> f64 {
     }
     if x.is_infinite() {
         return f64::NEG_INFINITY;
+    }
+    if a >= TEMME_MIN_SHAPE {
+        return log_gamma_q_temme(a, x);
     }
     if a < 1.0 && x <= SMALL_SHAPE_MAX_X {
         gamma_q_small_shape(a, x).clamp(f64::MIN_POSITIVE, 1.0).ln()
@@ -704,6 +710,9 @@ pub fn gamma_p(a: f64, x: f64) -> f64 {
     if x.is_infinite() {
         return 1.0;
     }
+    if a >= TEMME_MIN_SHAPE {
+        return gamma_p_temme(a, x);
+    }
     if x < a + 1.0 {
         // Series representation: P(a, x) = e^{-x} x^a sum_{n=0}^∞ x^n / Γ(a + n + 1).
         let max_iter = 2_000_usize
@@ -783,6 +792,52 @@ fn gamma_q_cf(a: f64, x: f64) -> f64 {
 }
 
 const STIRLING_MIN_SHAPE: f64 = 10.0;
+/// Shape threshold above which incomplete gamma switches from series/CF to
+/// Temme's (1979) `O(1)` uniform asymptotic expansion (`12 * sqrt(1e7) < 38_000 < 50_000`,
+/// so below this threshold the series/CF always converges within `max_iter`).
+const TEMME_MIN_SHAPE: f64 = 1.0e7;
+
+fn temme_terms(a: f64, x: f64) -> (f64, f64, f64, f64) {
+    let u = (x - a) / a;
+    let r = rlog1(u);
+    let eta = (2.0 * r).sqrt().copysign(u);
+    let c0 = if u.abs() < 1e-4 {
+        -1.0 / 3.0
+            + eta
+                * (1.0 / 12.0
+                    + eta * (-23.0 / 540.0 + eta * (353.0 / 12_960.0 - eta * 589.0 / 30_240.0)))
+    } else {
+        1.0 / u - 1.0 / eta
+    };
+    (u, r, eta, c0)
+}
+
+fn gamma_p_temme(a: f64, x: f64) -> f64 {
+    let (_, r, eta, c0) = temme_terms(a, x);
+    let z = eta * (0.5 * a).sqrt();
+    let corr = (-a * r).exp() / (TAU * a).sqrt() * c0;
+    (0.5 * erfc(-z) - corr).clamp(0.0, 1.0)
+}
+
+fn gamma_q_temme(a: f64, x: f64) -> f64 {
+    let (_, r, eta, c0) = temme_terms(a, x);
+    let z = eta * (0.5 * a).sqrt();
+    let corr = (-a * r).exp() / (TAU * a).sqrt() * c0;
+    (0.5 * erfc(z) + corr).clamp(0.0, 1.0)
+}
+
+fn log_gamma_q_temme(a: f64, x: f64) -> f64 {
+    let (u, r, eta, c0) = temme_terms(a, x);
+    if u > 0.0 && a * r > 500.0 {
+        // Saddle-point cancellation of 1/eta between erfc(z)/2 and corr gives
+        // Q(a, x) ≈ exp(-a * r) / (sqrt(2 * pi * a) * u).
+        (-a * r - 0.5 * (TAU * a).ln() - u.ln()).min(0.0)
+    } else {
+        let z = eta * (0.5 * a).sqrt();
+        let corr = (-a * r).exp() / (TAU * a).sqrt() * c0;
+        (0.5 * erfc(z) + corr).clamp(f64::MIN_POSITIVE, 1.0).ln()
+    }
+}
 
 /// Stirling-series remainder `δ(z) = ln Γ(z) - [(z - 1/2) ln z - z + ln(2π) / 2]` for
 /// `z >= STIRLING_MIN_SHAPE` (R `lgammacor`; DiDonato & Morris 1992, *ACM TOMS* 18(3)).
